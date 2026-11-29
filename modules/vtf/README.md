@@ -1,0 +1,56 @@
+# gmod-texgen-wasm
+
+Texture converter for Garry's Mod: **VTF, PNG, JPEG, GIF and WebP** to each other, animated GIF / WebP / VTF frames included,
+with its own BC1 (DXT1) / BC3 (DXT5) encoder. Built as `texconv.wasm` for GMod's CEF (Chromium 86 feature set) and used by
+[DreamWork](https://github.com/Pika-Software/dreamwork) as the `texconv` worklet behind `std.Image`.
+
+| Format | Decode                                             | Encode                                                      |
+| ------ | -------------------------------------------------- | ----------------------------------------------------------- |
+| VTF    | 7.0 - 7.5, RGBA/BGRA/ABGR/ARGB/RGB/BGR/BGRX, DXT1/5, every frame (largest mip, first face) | 7.2, those formats, mipmaps, every frame |
+| PNG    | every color type and depth (16-bit is reduced to 8) | RGBA8                                                       |
+| JPEG   | baseline / progressive                              | quality 1-100, alpha dropped                                |
+| GIF    | composited frames, delays, loop count               | per-frame 256 colour palette, transparency, delays, loops   |
+| WebP   | lossy / lossless, animated                          | lossless, animated                                          |
+
+## Using it from Lua (DreamWork)
+
+```lua
+futures.run( function()
+    local image = std.Image.decodeAsync( gif_data )           -- Canvas frames + delays
+    local vtf = image:encodeAsync( "vtf", { pixelFormat = "DXT5" } )
+    local png = std.Image.convertAsync( vtf_data, "png" )     -- bytes to bytes, no Canvas in Lua
+end )
+```
+
+Without WebAssembly the worklet falls back to Lua: VTF only, DXT written as BGRA8888.
+
+## ABI
+
+One call per conversion, see [`glue/texconv.js`](glue/texconv.js) (the exact code the worklet evaluates in the page):
+
+- `tc_alloc(len) -> ptr`, `tc_free(ptr, len)`
+- `tc_convert(input, input_len, options, options_len) -> 0 | 1`: input is any supported file (format detected from its signature),
+  options are JSON; on `0` the output is the converted file, on `1` it is the UTF-8 error message
+- `tc_output_ptr()`, `tc_output_len()`, `tc_output_free()`
+
+Options: `format` (`"png" | "jpeg" | "gif" | "webp" | "vtf" | "frames"`), `quality` (JPEG, 90), `pixel_format` (VTF, `"DXT5"`),
+`mipmaps` (VTF, `true`), `delay` (ms for every frame, VTF frames have none).
+
+`"frames"` is the raw container DreamWork reads into Canvases: `"TCFR"`, u32 width, height, frame count, loop count
+(plays, 0 = forever), then per frame u32 delay ms + RGBA8 pixels, little-endian. It is accepted as input too.
+
+Headers claiming more than 16384 px per side or 512 MiB of frames are rejected before allocating.
+
+## Build and test
+
+```sh
+nix develop
+npm test                 # builds dist/texconv.wasm, then the Node tests (ABI through the glue, Chromium 86 feature gate)
+tests/fixtures/make.sh   # regenerates fixtures (ImageMagick + make_vtf.py, written from the VTF spec)
+```
+
+Live tests of `std.Image` in a running game live in DreamWork: `tests/image/run.py menu --wasm dist/texconv.wasm --gmod <garrysmod dir>`.
+
+CI (`.github/workflows/build.yml`) runs the same `nix develop --command npm test`; every push to `main` publishes
+`texconv.wasm` + `SHA256SUMS` as a GitHub release tagged with the short commit SHA, which the worklet downloads from
+`releases/latest/download/texconv.wasm`.

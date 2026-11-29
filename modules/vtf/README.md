@@ -1,4 +1,4 @@
-# gmod-texgen-wasm
+# gmod-texconv-wasm
 
 Texture converter for Garry's Mod: **VTF, PNG, JPEG, GIF and WebP** to each other, animated GIF / WebP / VTF frames included,
 with its own BC1 (DXT1) / BC3 (DXT5) encoder. Built as `texconv.wasm` for GMod's CEF (Chromium 86 feature set) and used by

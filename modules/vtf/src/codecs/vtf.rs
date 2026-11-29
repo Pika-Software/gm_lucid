@@ -1,6 +1,6 @@
 //! Valve Texture Format 7.0-7.5: the largest mipmap of every frame (first face, first slice).
 
-use crate::{Frame, Image, image::check_size};
+use crate::{Flags, Frame, Image, Options, image::check_size};
 
 pub const MAGIC: &[u8] = b"VTF\0";
 
@@ -164,11 +164,67 @@ fn low_resolution_size(format: u32, width: usize, height: usize) -> Result<usize
     Ok(Format::from_id(format)?.size(width, height))
 }
 
-const FLAG_NOMIP: u32 = 0x100;
-const FLAG_NOLOD: u32 = 0x200;
+/// `TEXTUREFLAGS_*` from the Source SDK 2013 `public/vtf/vtf.h`, the ones GMod's engine reads.
+const ENGINE_FLAGS: [(&str, u32); 27] = [
+    ("POINTSAMPLE", 0x0000_0001),
+    ("TRILINEAR", 0x0000_0002),
+    ("CLAMPS", 0x0000_0004),
+    ("CLAMPT", 0x0000_0008),
+    ("ANISOTROPIC", 0x0000_0010),
+    ("HINT_DXT5", 0x0000_0020),
+    ("SRGB", 0x0000_0040),
+    ("NORMAL", 0x0000_0080),
+    ("NOMIP", 0x0000_0100),
+    ("NOLOD", 0x0000_0200),
+    ("ALL_MIPS", 0x0000_0400),
+    ("PROCEDURAL", 0x0000_0800),
+    ("ONEBITALPHA", 0x0000_1000),
+    ("EIGHTBITALPHA", 0x0000_2000),
+    ("ENVMAP", 0x0000_4000),
+    ("RENDERTARGET", 0x0000_8000),
+    ("DEPTHRENDERTARGET", 0x0001_0000),
+    ("NODEBUGOVERRIDE", 0x0002_0000),
+    ("SINGLECOPY", 0x0004_0000),
+    ("STAGING_MEMORY", 0x0008_0000),
+    ("IMMEDIATE_CLEANUP", 0x0010_0000),
+    ("IGNORE_PICMIP", 0x0020_0000),
+    ("NODEPTHBUFFER", 0x0080_0000),
+    ("CLAMPU", 0x0200_0000),
+    ("VERTEXTEXTURE", 0x0400_0000),
+    ("SSBUMP", 0x0800_0000),
+    ("BORDER", 0x2000_0000),
+];
 
-/// Writes a VTF 7.2 without a low resolution thumbnail.
-pub fn encode(image: &Image, pixel_format: &str, mipmaps: bool) -> Result<Vec<u8>, String> {
+const FLAG_POINTSAMPLE: u32 = 0x0001;
+const FLAG_CLAMPS: u32 = 0x0004;
+const FLAG_CLAMPT: u32 = 0x0008;
+const FLAG_NOMIP: u32 = 0x0100;
+const FLAG_NOLOD: u32 = 0x0200;
+
+/// The flags requested by `clamp`, `point_sample` and `flags`.
+pub fn flags(options: &Options) -> Result<u32, String> {
+    let mut bits = match &options.flags {
+        Flags::Mask(mask) => *mask,
+        Flags::Names(names) => names.iter().try_fold(0, |bits, name| {
+            let upper = name.to_ascii_uppercase();
+            let short = upper.strip_prefix("TEXTUREFLAGS_").unwrap_or(&upper);
+            match ENGINE_FLAGS.iter().find(|(flag, _)| *flag == short) {
+                Some((_, bit)) => Ok(bits | bit),
+                None => Err(format!("unknown VTF flag '{name}'")),
+            }
+        })?,
+    };
+    if options.clamp {
+        bits |= FLAG_CLAMPS | FLAG_CLAMPT;
+    }
+    if options.point_sample {
+        bits |= FLAG_POINTSAMPLE;
+    }
+    Ok(bits)
+}
+
+/// Writes a VTF 7.2 without a low resolution thumbnail; NOMIP|NOLOD are added to `flags` without mipmaps.
+pub fn encode(image: &Image, pixel_format: &str, mipmaps: bool, flags: u32) -> Result<Vec<u8>, String> {
     let format = Format::from_name(pixel_format)?;
     let (width, height) = (image.width as usize, image.height as usize);
     let (Ok(w16), Ok(h16), Ok(frame_count)) = (u16::try_from(width), u16::try_from(height), u16::try_from(image.frames.len())) else {
@@ -176,7 +232,7 @@ pub fn encode(image: &Image, pixel_format: &str, mipmaps: bool) -> Result<Vec<u8
     };
 
     let mip_count = if mipmaps { width.max(height).ilog2() as usize + 1 } else { 1 };
-    let flags = if mip_count == 1 { FLAG_NOMIP | FLAG_NOLOD } else { 0 };
+    let flags = if mip_count == 1 { flags | FLAG_NOMIP | FLAG_NOLOD } else { flags };
 
     // levels[mip][frame], level 0 = full size
     let mut levels = vec![image.frames.iter().map(|f| f.rgba.clone()).collect::<Vec<_>>()];

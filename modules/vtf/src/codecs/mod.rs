@@ -33,7 +33,7 @@ pub fn encode(image: &Image, options: &Options) -> Result<Vec<u8>, String> {
         "png" => png::encode(image),
         "gif" => gif::encode(image),
         "webp" => webp::encode(image),
-        "vtf" => vtf::encode(image, options.pixel_format.as_deref().unwrap_or("DXT5"), options.mipmaps),
+        "vtf" => vtf::encode(image, options.pixel_format.as_deref().unwrap_or("DXT5"), options.mipmaps, vtf::flags(options)?),
         "jpeg" | "jpg" => jpeg::encode(image, options.quality),
         other => Err(format!("unsupported target format '{other}'")),
     }

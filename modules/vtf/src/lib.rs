@@ -25,9 +25,35 @@ pub struct Options {
     /// Write a VTF mipmap chain.
     #[serde(default = "yes")]
     pub mipmaps: bool,
+    /// Clamp S/T (U/V) sampling (`TEXTUREFLAGS_CLAMPS|CLAMPT`).
+    ///
+    /// Without this, bilinear filtering at the edge samples the opposite side and looks like a UV shift.
+    /// Leave off for tiling world textures.
+    #[serde(default)]
+    pub clamp: bool,
+    /// Nearest-neighbour sampling (`TEXTUREFLAGS_POINTSAMPLE`) instead of bilinear.
+    #[serde(default)]
+    pub point_sample: bool,
+    /// Extra `TEXTUREFLAGS_*` written into a VTF, ORed with the ones above.
+    #[serde(default)]
+    pub flags: Flags,
     /// Overrides the delay of every frame, in milliseconds (VTF frames have none).
     #[serde(default)]
     pub delay: Option<u32>,
+}
+
+/// VTF flags: engine names (`"clamps"`, `"TEXTUREFLAGS_SSBUMP"`, case-insensitive) or a raw bit mask.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Flags {
+    Names(Vec<String>),
+    Mask(u32),
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Flags::Mask(0)
+    }
 }
 
 fn yes() -> bool {

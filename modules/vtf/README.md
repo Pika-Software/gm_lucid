@@ -4,20 +4,20 @@ Texture converter for Garry's Mod: **VTF, PNG, JPEG, GIF and WebP** to each othe
 with its own BC1 (DXT1) / BC3 (DXT5) encoder. Built as `texconv.wasm` for GMod's CEF (Chromium 86 feature set) and used by
 [DreamWork](https://github.com/Pika-Software/dreamwork) as the `texconv` worklet behind `std.Image`.
 
-| Format | Decode                                             | Encode                                                      |
-| ------ | -------------------------------------------------- | ----------------------------------------------------------- |
-| VTF    | 7.0 - 7.5, RGBA/BGRA/ABGR/ARGB/RGB/BGR/BGRX, DXT1/5, every frame (largest mip, first face) | 7.2, those formats, mipmaps, every frame |
-| PNG    | every color type and depth (16-bit is reduced to 8) | RGBA8                                                       |
-| JPEG   | baseline / progressive                              | quality 1-100, alpha dropped                                |
-| GIF    | composited frames, delays, loop count               | per-frame 256 colour palette, transparency, delays, loops   |
-| WebP   | lossy / lossless, animated                          | lossless, animated                                          |
+| Format | Decode                                                                                     | Encode                                                    |
+| ------ | ------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
+| VTF    | 7.0 - 7.5, RGBA/BGRA/ABGR/ARGB/RGB/BGR/BGRX, DXT1/5, every frame (largest mip, first face) | 7.2, those formats, mipmaps, every frame                  |
+| PNG    | every color type and depth (16-bit is reduced to 8)                                        | RGBA8                                                     |
+| JPEG   | baseline / progressive                                                                     | quality 1-100, alpha dropped                              |
+| GIF    | composited frames, delays, loop count                                                      | per-frame 256 colour palette, transparency, delays, loops |
+| WebP   | lossy / lossless, animated                                                                 | lossless, animated                                        |
 
 ## Using it from Lua (DreamWork)
 
 ```lua
 futures.run( function()
     local image = std.Image.decodeAsync( gif_data )           -- Canvas frames + delays
-    local vtf = image:encodeAsync( "vtf", { pixelFormat = "DXT5" } )
+    local vtf = image:encodeAsync( "vtf", { pixelFormat = "DXT5", clamp = true } )
     local png = std.Image.convertAsync( vtf_data, "png" )     -- bytes to bytes, no Canvas in Lua
 end )
 ```
@@ -34,7 +34,10 @@ One call per conversion, see [`glue/texconv.js`](glue/texconv.js) (the exact cod
 - `tc_output_ptr()`, `tc_output_len()`, `tc_output_free()`
 
 Options: `format` (`"png" | "jpeg" | "gif" | "webp" | "vtf" | "frames"`), `quality` (JPEG, 90), `pixel_format` (VTF, `"DXT5"`),
-`mipmaps` (VTF, `true`), `delay` (ms for every frame, VTF frames have none).
+`mipmaps` (VTF, `true`), `clamp` (VTF, `false` — set for HUD/sprites so edges do not wrap-bleed),
+`point_sample` (VTF, `false`), `flags` (VTF, extra `TEXTUREFLAGS_*` ORed with the above: engine names such as
+`["ssbump", "TEXTUREFLAGS_ANISOTROPIC"]`, case-insensitive, or a bit mask; every Source SDK 2013 flag is known, `NOMIP|NOLOD`
+are added without mipmaps), `delay` (ms for every frame, VTF frames have none).
 
 `"frames"` is the raw container DreamWork reads into Canvases: `"TCFR"`, u32 width, height, frame count, loop count
 (plays, 0 = forever), then per frame u32 delay ms + RGBA8 pixels, little-endian. It is accepted as input too.

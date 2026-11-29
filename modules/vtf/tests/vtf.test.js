@@ -121,6 +121,53 @@ test("writes a full mipmap chain, smallest first, box-filtered", () => {
   assert.deepEqual([...vtf.subarray(100)], [...pixels], "4x4 level last");
 });
 
+test("clamp sets CLAMPS|CLAMPT, point_sample sets POINTSAMPLE", () => {
+  const pixels = Uint8Array.from([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128]);
+  const base = { format: "vtf", pixel_format: "RGBA8888", mipmaps: false };
+  const plain = header(convert(buildFrames({ width: 2, height: 2, frames: [{ pixels }] }), base));
+  assert.equal(plain.flags & 0x300, 0x300, "NOMIP|NOLOD when no mipmaps");
+  assert.equal(plain.flags & 0xd, 0, "no clamp/point by default");
+
+  const clamped = header(convert(buildFrames({ width: 2, height: 2, frames: [{ pixels }] }), { ...base, clamp: true }));
+  assert.equal(clamped.flags & 0xc, 0xc, "CLAMPS|CLAMPT");
+
+  const point = header(convert(buildFrames({ width: 2, height: 2, frames: [{ pixels }] }), { ...base, point_sample: true }));
+  assert.equal(point.flags & 0x1, 0x1, "POINTSAMPLE");
+
+  const both = header(convert(buildFrames({ width: 2, height: 2, frames: [{ pixels }] }), { ...base, clamp: true, point_sample: true }));
+  assert.equal(both.flags & 0x30d, 0x30d, "NOMIP|NOLOD|CLAMPS|CLAMPT|POINTSAMPLE");
+});
+
+// Bit values from the Source SDK 2013 public/vtf/vtf.h CompiledVtfFlags enum
+const ENGINE_FLAGS = {
+  pointsample: 0x1, trilinear: 0x2, clamps: 0x4, clampt: 0x8, anisotropic: 0x10, hint_dxt5: 0x20, srgb: 0x40,
+  normal: 0x80, nomip: 0x100, nolod: 0x200, all_mips: 0x400, procedural: 0x800, onebitalpha: 0x1000,
+  eightbitalpha: 0x2000, envmap: 0x4000, rendertarget: 0x8000, depthrendertarget: 0x10000, nodebugoverride: 0x20000,
+  singlecopy: 0x40000, staging_memory: 0x80000, immediate_cleanup: 0x100000, ignore_picmip: 0x200000,
+  nodepthbuffer: 0x800000, clampu: 0x2000000, vertextexture: 0x4000000, ssbump: 0x8000000, border: 0x20000000,
+};
+
+test("flags option sets every engine flag by name", () => {
+  const frames = buildFrames({ width: 2, height: 2, frames: [{ pixels: new Uint8Array(16).fill(255) }] });
+  for (const [name, bit] of Object.entries(ENGINE_FLAGS)) {
+    const h = header(convert(frames, { format: "vtf", pixel_format: "RGBA8888", mipmaps: true, flags: [name] }));
+    assert.equal(h.flags, bit, name);
+  }
+});
+
+test("flags option takes TEXTUREFLAGS_ names in any case, or a raw bit mask", () => {
+  const frames = buildFrames({ width: 2, height: 2, frames: [{ pixels: new Uint8Array(16).fill(255) }] });
+  const base = { format: "vtf", pixel_format: "RGBA8888", mipmaps: true };
+  assert.equal(header(convert(frames, { ...base, flags: ["TEXTUREFLAGS_SSBUMP", "Trilinear"] })).flags, 0x8000002);
+  assert.equal(header(convert(frames, { ...base, flags: 0x2000010 })).flags, 0x2000010);
+  assert.equal(header(convert(frames, { ...base, flags: ["anisotropic"], clamp: true })).flags, 0x1c, "ORed with clamp");
+});
+
+test("flags option rejects unknown names", () => {
+  const frames = buildFrames({ width: 2, height: 2, frames: [{ pixels: new Uint8Array(16).fill(255) }] });
+  assert.throws(() => convert(frames, { format: "vtf", flags: ["clampz"] }), /unknown VTF flag 'clampz'/);
+});
+
 // Two colours on a line are exactly representable in BC1/BC3; red + blue is the case a (1,1,1)-seeded PCA misses
 for (const pixelFormat of ["DXT1", "DXT5"]) {
   test(`${pixelFormat} keeps both colours of a two-colour block (8 red, 8 blue)`, () => {

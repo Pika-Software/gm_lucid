@@ -5,11 +5,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1796850995,
-        "narHash": "sha256-SEBQEhJl5m/iD9QwQ5jovSX89BNdTKyuQ+O699FB01s=",
+        "lastModified": 1797917750,
+        "narHash": "sha256-9FilHqRj/1xETv6aBsStmg0a0qrFpyZJRaFlbiV+kuo=",
         "owner": "unknown-gd",
         "repo": "gm_wasm",
-        "rev": "441611d4c26b72352f129900ee5ea8cd98051134",
+        "rev": "07b6613e41e33fa2bc4b2dbd5292d537ba6b9c28",
         "type": "github"
       },
       "original": {

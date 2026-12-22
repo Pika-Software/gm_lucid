@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   wasm:
-    name: Build + test crypto.wasm (Nix)
+    name: Build + test crypto.wasm and crypto.aot (Nix)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -29,7 +29,6 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: crypto
-          # crypto.aot appears once the gm_wasm input exports wamrc.
           path: |
             dist/crypto.wasm
             dist/crypto.aot

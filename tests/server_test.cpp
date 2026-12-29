@@ -166,6 +166,12 @@ void keep_alive() {
     site.clients.send(old, "GET /old HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
     CHECK(has(site.read_to(old, "GET /old "), "Connection: keep-alive"));
     CHECK(!site.sockets[old].ended);
+
+    // new options also count for connections that are already open
+    options.max_body = 2;
+    site.runtime.configure(site.id, options);
+    site.clients.send(old, "POST /big HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc");
+    CHECK(has(site.read_to(old, "413"), "HTTP/1.1 413"));
 }
 
 void refused() {

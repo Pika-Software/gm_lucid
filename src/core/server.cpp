@@ -296,6 +296,7 @@ struct HttpServer::Connection {
     void parse(std::string_view data) {
         if (!receiving) {
             receiving = true;
+            if (listener != nullptr) options = listener->options;  // they can change between two requests
             start_timer(options->header_timeout_ms);
         }
         const llhttp_errno_t code = llhttp_execute(&parser, data.data(), data.size());

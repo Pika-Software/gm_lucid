@@ -5,7 +5,7 @@ The native module of [Dreamwork](https://github.com/Pika-Software/dreamwork) for
 | file | realm | contents |
 | --- | --- | --- |
 | `gmsv_lucid_<platform>.dll` | server, menu | everything |
-| `gmcl_lucid_<platform>.dll` | client | the same without raw sockets, and with the limits below |
+| `gmcl_lucid_<platform>.dll` | client | the same without raw sockets and the HTTP server, and with the limits below |
 | `lucid_shader_<platform>.dll` | all, optional | the shader compiler, without it `lucid.shader` is missing |
 
 `<platform>` is `linux64`, `win64` or `osx64`. The files go into `garrysmod/lua/bin`.
@@ -31,13 +31,16 @@ Any server a player joins can run Lua on their client, so the client is a build 
 - The body of a request can be sent piece by piece ( `stream` ), and receiving can be paused, so neither has to fit into memory.
 - `file:` URLs never reach curl, not by a redirect either. Dreamwork answers them itself from its own file system.
 - WebSockets use the same connections, DNS, TLS and limits. The protocol is `src/core/websocket.cpp` with `permessage-deflate`, curl only moves the bytes. Pings are answered by the module, `lucid.ws.close` waits for the answer of the server.
+- The HTTP server ( `lucid.server`, not on clients ) speaks HTTP/1.1 and 1.0 with keep-alive, bodies in chunks and WebSockets with `permessage-deflate`. llhttp reads the requests in its strict mode. A request comes to Lua as one event when its body is complete, the answer can be sent at once or in parts, at any later time.
+- Everything a client of that server can make it hold is limited: heads to 64 KiB and 128 headers, bodies to 8 MiB each ( `max_body` ) and 256 MiB together, 1024 connections, where idle ones make room for new ones. Slow senders are dropped: 15 s for the head, at least 1 KiB/s for the body, 30 s without progress of an answer. WebSockets are pinged every 30 s.
+- The HTTP server has no TLS and no HTTP/2. For the internet put a reverse proxy ( Caddy, nginx, a CDN ) in front of it.
 - Files: `lucid.fs` works in the `garrysmod` folder that the module was loaded from, Lua can neither name nor choose another one. Everything there can be read. On a server only `data/` can be changed, in the main menu the whole folder ( `lucid.fs.everywhere` ), and programs ( `exe`, `dll`, `so`, ... ) can't be written anywhere. Whether a state is the menu is asked from the engine, the global `MENU_DLL` alone unlocks nothing. Links that the owner of the server made are followed, deleting a folder never goes through them.
 - `write` replaces a file at once. Operations on the same file keep their order, on whatever thread they run, and all of them are done before the module is unloaded.
 - Names match in any case and new ones are lower case, both like in the engine.
 - `lucid.fs.watch` reports changes in folders within about 10 ms, without what is in their folders. It ends when a folder is removed or replaced.
 - Requests with own DNS servers or `public_only` share neither connections nor DNS answers with others.
 
-Dreamwork wraps this in `dreamwork.engine.lucid`, `dreamwork.engine.tcp`, `std.http.client`, `std.WebSocket`, `dreamwork.vfs`, `std.compress` and `std.checksum`, use those instead of the global `lucid`.
+Dreamwork wraps this in `dreamwork.engine.lucid`, `dreamwork.engine.tcp`, `std.http.client`, `std.http.Server`, `std.WebSocket`, `dreamwork.vfs`, `std.compress` and `std.checksum`, use those instead of the global `lucid`.
 
 ## WebAssembly modules
 
@@ -63,7 +66,7 @@ cmake --build --preset linux64
 ctest --test-dir build/linux64
 ```
 
-The test `websocket_python` needs the Python package `websockets`, else it is skipped.
+The tests `websocket_python` and `server_python` need the Python package `websockets`, else that part is skipped.
 
 `lucid_shader` is only built after `scripts/modules.sh shadercompiler`, which makes the C code for it. It needs GCC or clang. For Windows it is built with MinGW, also next to a module from MSVC.
 
@@ -73,7 +76,7 @@ Builds with a Nix compiler need `patchelf --remove-rpath` before they are used o
 
 ## Clients
 
-Every server that a player joins can run Lua, so the client is a build of its own without raw sockets. Its files are the ones in `data/`: nothing else can be read or changed, programs can't be written, there is no limit for the size. What it has is limited in C++, Lua can't change it:
+Every server that a player joins can run Lua, so the client is a build of its own without raw sockets and without a server. Its files are the ones in `data/`: nothing else can be read or changed, programs can't be written, there is no limit for the size. What it has is limited in C++, Lua can't change it:
 
 - one job decodes at most 512 MiB, whatever `limit` asks for
 - jobs that wait and results that nobody polled take at most 1 GiB, then `run` and `compile` return nothing until some are polled
@@ -99,6 +102,6 @@ All builds have stack protection, read-only tables of functions ( RELRO ) or Con
 
 ## License
 
-MIT, see `LICENSE`. Contains [libuv](https://github.com/libuv/libuv) (MIT), [curl](https://github.com/curl/curl) (curl license), [nghttp2](https://github.com/nghttp2/nghttp2) (MIT), [c-ares](https://github.com/c-ares/c-ares) (MIT), [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) (Apache-2.0, not on Windows), [zlib-ng](https://github.com/zlib-ng/zlib-ng) (zlib license), [lz4](https://github.com/lz4/lz4) (BSD-2-Clause), [liblzma](https://github.com/tukaani-project/xz) (0BSD) and [xxHash](https://github.com/Cyan4973/xxHash) (BSD-2-Clause).
+MIT, see `LICENSE`. Contains [libuv](https://github.com/libuv/libuv) (MIT), [curl](https://github.com/curl/curl) (curl license), [nghttp2](https://github.com/nghttp2/nghttp2) (MIT), [llhttp](https://github.com/nodejs/llhttp) (MIT), [c-ares](https://github.com/c-ares/c-ares) (MIT), [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) (Apache-2.0, not on Windows), [zlib-ng](https://github.com/zlib-ng/zlib-ng) (zlib license), [lz4](https://github.com/lz4/lz4) (BSD-2-Clause), [liblzma](https://github.com/tukaani-project/xz) (0BSD) and [xxHash](https://github.com/Cyan4973/xxHash) (BSD-2-Clause).
 
 `modules/shadercompiler` and `lucid_shader_<platform>.dll` are LGPL-2.1-or-later, like [vkd3d](https://gitlab.winehq.org/wine/vkd3d) that they contain. The library also has the runtime headers of [wabt](https://github.com/WebAssembly/wabt) (Apache-2.0). Every other module has its license in its folder.

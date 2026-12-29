@@ -15,6 +15,8 @@ enum class Op : std::uint8_t { Continuation = 0, Text = 1, Binary = 2, Close = 8
 // Codes of Close frames.
 inline constexpr int kNormal = 1000, kProtocolError = 1002, kNoCode = 1005, kLost = 1006, kInvalidData = 1007, kTooLarge = 1009;
 
+enum class Side : std::uint8_t { Client, Server };
+
 // permessage-deflate as both sides agreed on it.
 struct Compression {
     bool enabled = false;
@@ -32,13 +34,16 @@ std::string accept_of(std::string_view key);    // Sec-WebSocket-Accept
 // Checks the answer of a server: header lines, the key we sent, our Sec-WebSocket-Protocol. Returns the error or nothing.
 std::string check_answer(std::string_view headers, std::string_view key, std::string_view protocols, bool offered, Compression &compression);
 
+// For a server: takes the first offer of a client that works, returns our Sec-WebSocket-Extensions.
+std::string choose_compression(std::string_view offers, Compression &compression);
+
 struct Deflater;
 struct Inflater;
 
-// Makes frames of a client, which are masked.
+// Makes the frames of one side, the ones of a client are masked.
 class Encoder {
 public:
-    Encoder();
+    explicit Encoder(Side side = Side::Client);
     ~Encoder();
     // Before the first message.
     bool compress(const Compression &compression);
@@ -50,13 +55,14 @@ public:
 private:
     std::string frame(std::uint8_t first, std::string_view payload);
 
+    Side side_;
     std::unique_ptr<Deflater> deflater_;
     bool takeover_ = true;
     std::string random_;
     std::size_t random_used_ = 0;
 };
 
-// Takes frames of a server in pieces of any size.
+// Takes the frames of the other side in pieces of any size.
 class Decoder {
 public:
     struct Handler {
@@ -65,7 +71,8 @@ public:
     };
 
     // `max_size` is the largest message after decoding, 0 is no limit.
-    Decoder(Handler handler, std::uint64_t max_size);
+    // `side` is ours.
+    Decoder(Handler handler, std::uint64_t max_size, Side side = Side::Client);
     ~Decoder();
     bool compress(const Compression &compression);
 
@@ -82,6 +89,7 @@ private:
 
     Handler handler_;
     std::uint64_t max_size_;
+    Side side_;
     std::unique_ptr<Inflater> inflater_;
     bool takeover_ = true;
 
@@ -89,6 +97,8 @@ private:
     bool in_payload_ = false, fin_ = false;
     Op op_ = Op::Continuation;
     std::uint64_t left_ = 0;  // of the payload
+    char mask_[4] = {};
+    std::size_t mask_at_ = 0;
     std::string control_;
 
     bool in_message_ = false, binary_ = false, compressed_ = false;

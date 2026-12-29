@@ -161,13 +161,40 @@ std::string check_answer(std::string_view headers, std::string_view key, std::st
     return {};
 }
 
+std::string choose_compression(std::string_view offers, Compression &compression) {
+    for (const std::string_view offer : split(offers, ',')) {
+        const std::vector<std::string_view> parts = split(offer, ';');
+        if (parts.empty() || !same_text(parts[0], kOffer)) continue;
+        Compression chosen;
+        chosen.enabled = true;
+        std::string answer = kOffer;
+        bool possible = true;
+        for (std::size_t i = 1; i < parts.size(); ++i) {
+            const std::string_view name = trim(parts[i].substr(0, parts[i].find('=')));
+            if (same_text(parts[i], "server_no_context_takeover")) {
+                chosen.server_takeover = false;
+                answer += "; server_no_context_takeover";
+            } else if (same_text(parts[i], "client_no_context_takeover")) {
+                chosen.client_takeover = false;
+                answer += "; client_no_context_takeover";
+            } else if (!same_text(name, "client_max_window_bits")) {
+                possible = false;  // also server_max_window_bits: ours is always the full one
+            }
+        }
+        if (!possible) continue;
+        compression = chosen;
+        return answer;
+    }
+    return {};
+}
+
 // --- Encoder
 
-Encoder::Encoder() = default;
+Encoder::Encoder(Side side) : side_(side) {}
 Encoder::~Encoder() = default;
 
 bool Encoder::compress(const Compression &compression) {
-    takeover_ = compression.client_takeover;
+    takeover_ = side_ == Side::Client ? compression.client_takeover : compression.server_takeover;
     deflater_ = std::make_unique<Deflater>();
     deflater_->open = deflateInit2(&deflater_->stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) == Z_OK;
     return deflater_->open;
@@ -207,7 +234,9 @@ std::string Encoder::control(Op op, std::string_view payload) {
 }
 
 std::string Encoder::frame(std::uint8_t first, std::string_view payload) {
-    if (random_used_ == random_.size()) {
+    const bool masked = side_ == Side::Client;
+    const std::uint8_t mask_bit = masked ? kMasked : 0;
+    if (masked && random_used_ == random_.size()) {
         random_.resize(1024);
         random_used_ = 0;
         if (!random_bytes(random_.data(), random_.size())) {
@@ -222,12 +251,17 @@ std::string Encoder::frame(std::uint8_t first, std::string_view payload) {
     const std::uint64_t size = payload.size();
     int bytes = 0;
     if (size < 126) {
-        out += static_cast<char>(kMasked | size);
+        out += static_cast<char>(mask_bit | size);
     } else {
         bytes = size < 65536 ? 2 : 8;
-        out += static_cast<char>(kMasked | (bytes == 2 ? 126 : 127));
+        out += static_cast<char>(mask_bit | (bytes == 2 ? 126 : 127));
     }
     while (bytes-- > 0) out += static_cast<char>(size >> (bytes * 8));
+
+    if (!masked) {
+        out.append(payload);
+        return out;
+    }
 
     char mask[4];
     std::memcpy(mask, random_.data() + random_used_, 4);
@@ -242,11 +276,11 @@ std::string Encoder::frame(std::uint8_t first, std::string_view payload) {
 
 // --- Decoder
 
-Decoder::Decoder(Handler handler, std::uint64_t max_size) : handler_(std::move(handler)), max_size_(max_size) {}
+Decoder::Decoder(Handler handler, std::uint64_t max_size, Side side) : handler_(std::move(handler)), max_size_(max_size), side_(side) {}
 Decoder::~Decoder() = default;
 
 bool Decoder::compress(const Compression &compression) {
-    takeover_ = compression.server_takeover;
+    takeover_ = side_ == Side::Client ? compression.server_takeover : compression.client_takeover;
     inflater_ = std::make_unique<Inflater>();
     inflater_->open = inflateInit2(&inflater_->stream, -MAX_WBITS) == Z_OK;
     return inflater_->open;
@@ -262,17 +296,20 @@ bool Decoder::feed(std::string_view data) {
     if (code_ != 0) return false;
     while (!closed_) {
         if (!in_payload_) {
-            // 2 bytes, then the rest of the length
+            // 2 bytes, then the rest of the length and the mask
+            const std::size_t extra = side_ == Side::Server ? 4 : 0;
             std::size_t wanted = 2;
             if (head_.size() >= 2) {
                 const int length = head_[1] & 127;
-                wanted += length == 126 ? 2 : length == 127 ? 8 : 0;
+                wanted += extra + (length == 126 ? 2 : length == 127 ? 8 : 0);
+                // else a client without a mask would have to send 4 more bytes to hear of it
+                if (extra != 0 && (head_[1] & kMasked) == 0) return fail(kProtocolError, "the client sent a frame without a mask");
             }
             const std::size_t size = std::min(wanted - head_.size(), data.size());
             head_.append(data.substr(0, size));
             data.remove_prefix(size);
             if (head_.size() < wanted) return true;
-            if (wanted == 2 && (head_[1] & 127) >= 126) continue;
+            if (wanted == 2 && (extra != 0 || (head_[1] & 127) >= 126)) continue;
             if (!begin_frame()) return false;
             head_.clear();
             in_payload_ = true;
@@ -280,7 +317,11 @@ bool Decoder::feed(std::string_view data) {
 
         std::string &to = op_ >= Op::Close ? control_ : message_;
         const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(left_, data.size()));
+        const std::size_t start = to.size();
         to.append(data.substr(0, size));
+        if (side_ == Side::Server) {
+            for (std::size_t i = start; i < to.size(); ++i) to[i] ^= mask_[mask_at_++ & 3];
+        }
         data.remove_prefix(size);
         left_ -= size;
         if (left_ != 0) return true;
@@ -293,6 +334,11 @@ bool Decoder::feed(std::string_view data) {
 
 bool Decoder::begin_frame() {
     const auto first = static_cast<std::uint8_t>(head_[0]), second = static_cast<std::uint8_t>(head_[1]);
+    if (side_ == Side::Server) {
+        std::memcpy(mask_, head_.data() + head_.size() - 4, 4);
+        mask_at_ = 0;
+        head_.resize(head_.size() - 4);
+    }
     left_ = second & 127;
     if (left_ >= 126) {
         left_ = 0;
@@ -303,7 +349,7 @@ bool Decoder::begin_frame() {
     op_ = static_cast<Op>(first & 15);
     const bool compressed = (first & kCompressed) != 0;
     if ((first & kReserved) != 0) return fail(kProtocolError, "reserved bits of a frame are set");
-    if ((second & kMasked) != 0) return fail(kProtocolError, "the server sent a masked frame");
+    if (side_ == Side::Client && (second & kMasked) != 0) return fail(kProtocolError, "the server sent a masked frame");
 
     switch (op_) {
     case Op::Text:

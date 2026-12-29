@@ -1,5 +1,7 @@
 #include "runtime.hpp"
 
+#include "net.hpp"
+#include "server.hpp"
 #include "watch.hpp"
 
 #include "http.hpp"
@@ -10,38 +12,6 @@
 #include <utility>
 
 namespace lucid {
-namespace {
-
-std::string describe(int status) {
-    return std::string(uv_strerror(status)) + " (" + uv_err_name(status) + ")";
-}
-
-int to_address(const std::string &host, int port, sockaddr_storage &out) {
-    const char *name = host == "localhost" ? "127.0.0.1" : host.c_str();
-    if (uv_ip4_addr(name, port, reinterpret_cast<sockaddr_in *>(&out)) == 0) return 0;
-    return uv_ip6_addr(name, port, reinterpret_cast<sockaddr_in6 *>(&out));
-}
-
-std::pair<std::string, int> from_address(const sockaddr_storage &address) {
-    char name[INET6_ADDRSTRLEN] = {};
-    if (address.ss_family == AF_INET6) {
-        const auto *in6 = reinterpret_cast<const sockaddr_in6 *>(&address);
-        uv_ip6_name(in6, name, sizeof(name));
-        return {name, ntohs(in6->sin6_port)};
-    }
-    const auto *in4 = reinterpret_cast<const sockaddr_in *>(&address);
-    uv_ip4_name(in4, name, sizeof(name));
-    return {name, ntohs(in4->sin_port)};
-}
-
-std::pair<std::string, int> peer_of(const uv_tcp_t *tcp) {
-    sockaddr_storage address{};
-    int size = sizeof(address);
-    if (uv_tcp_getpeername(tcp, reinterpret_cast<sockaddr *>(&address), &size) != 0) return {"", 0};
-    return from_address(address);
-}
-
-}  // namespace
 
 struct Runtime::Socket {
     enum class State : std::uint8_t { Listening, Connecting, Open, Lingering, Closed };
@@ -135,6 +105,7 @@ void Runtime::stop_loop() {
     for (const auto &entry : sockets_) open.push_back(entry.second);
     for (Socket *socket : open) finish(socket, {});
     http_.reset();
+    server_.reset();
     watches_.reset();
     uv_close(reinterpret_cast<uv_handle_t *>(&wake_), nullptr);
 }
@@ -188,6 +159,17 @@ std::optional<Event> Runtime::poll() {
             known_.emplace(event.peer, Known{event.link, true});
             return event;
         }
+        if (event.type == Event::Type::Request) {
+            if (usable(event.id) == nullptr) {  // the server was closed meanwhile
+                post([this, peer = event.peer] { end_socket(peer, true); });
+                continue;
+            }
+            Known known{event.link};
+            known.asks = true;
+            known.socket = event.request->socket;
+            known_.emplace(event.peer, std::move(known));
+            return event;
+        }
         if (event.type == Event::Type::Data || event.type == Event::Type::Message) {
             const std::size_t size = event.weight();
             const std::size_t left = event.link->unread.fetch_sub(size) - size;
@@ -195,6 +177,7 @@ std::optional<Event> Runtime::poll() {
                 const Id id = event.id;
                 post([this, id] {
                     if (http_ != nullptr && http_->resume(id)) return;
+                    if (server_ != nullptr && server_->resume(id)) return;
                     if (Socket *socket = find(id)) start_reading(socket);
                 });
             }
@@ -379,6 +362,7 @@ bool Runtime::send_body(Id id, std::string data) {
     known.link->unsent += data.size();
     post([this, id, link = known.link, data = std::move(data)]() mutable {
         const std::size_t size = data.size();
+        if (server_ != nullptr && server_->send_body(id, data)) return;
         if (http_ == nullptr || !http_->send_body(id, std::move(data))) link->unsent -= size;
     });
     return true;
@@ -388,6 +372,7 @@ bool Runtime::end_body(Id id) {
     if (usable(id) == nullptr || !known_[id].upload) return false;
     known_[id].upload.reset();
     post([this, id] {
+        if (server_ != nullptr && server_->end_body(id)) return;
         if (http_ != nullptr) http_->end_body(id);
     });
     return true;
@@ -398,6 +383,7 @@ bool Runtime::pause(Id id, bool on) {
     if (known == nullptr || known->link == nullptr) return false;
     if (known->link->held.exchange(on) && !on) {
         post([this, id] {
+            if (server_ != nullptr && server_->resume(id)) return;
             if (http_ != nullptr) http_->resume(id);
         });
     }
@@ -409,10 +395,10 @@ bool Runtime::send_message(Id id, std::string data, bool binary) {
     if (known == nullptr || !known->open) return false;
     known->link->unsent += data.size();
     post([this, id, binary, link = known->link, data = std::move(data)]() mutable {
-        if (http_ == nullptr) return;
         // what is not sent any more is not counted either
         const std::size_t size = data.size();
-        if (!http_->send(id, std::move(data), binary)) link->unsent -= size;
+        if (server_ != nullptr && server_->send(id, data, binary)) return;
+        if (http_ == nullptr || !http_->send(id, std::move(data), binary)) link->unsent -= size;
     });
     return true;
 }
@@ -421,8 +407,49 @@ bool Runtime::close_socket(Id id, int code, std::string reason) {
     const Known *known = usable(id);
     if (known == nullptr || !known->open) return false;
     post([this, id, code, reason = std::move(reason)] {
+        if (server_ != nullptr && server_->close(id, code, reason)) return;
         if (http_ != nullptr) http_->close(id, code, reason);
     });
+    return true;
+}
+
+ListenResult Runtime::serve(ServeOptions options) {
+    std::promise<ListenResult> promise;
+    auto future = promise.get_future();
+    const Id id = next_id_++;
+    post([this, id, options = std::move(options), &promise] {
+        if (server_ == nullptr) server_ = std::make_unique<HttpServer>(&loop_, [this](Event event) { emit(std::move(event)); }, [this] { return next_id_++; });
+        ListenResult result;
+        if (const int status = server_->listen(id, options, result.port); status == 0) result.id = id;
+        else result.error = describe(status);
+        promise.set_value(std::move(result));
+    });
+    ListenResult result = future.get();
+    if (result.id != 0) known_.emplace(id, Known{});
+    return result;
+}
+
+void Runtime::configure(Id id, ServeOptions options) {
+    post([this, id, options = std::move(options)] {
+        if (server_ != nullptr) server_->configure(id, options);
+    });
+}
+
+bool Runtime::respond(Id id, Response response) {
+    if (usable(id) == nullptr || !known_[id].asks) return false;
+    Known &known = known_[id];
+    known.asks = false;
+    if (!response.body) known.upload = response.size.value_or(UINT64_MAX);
+    post([this, id, response = std::move(response)]() mutable { server_->respond(id, std::move(response)); });
+    return true;
+}
+
+bool Runtime::accept(Id id, Response response, bool compression, std::uint64_t max_size) {
+    if (usable(id) == nullptr || !known_[id].asks || !known_[id].socket) return false;
+    Known &known = known_[id];
+    known.asks = false;
+    known.open = true;
+    post([this, id, compression, max_size, response = std::move(response)]() mutable { server_->accept(id, std::move(response), compression, max_size); });
     return true;
 }
 
@@ -705,6 +732,7 @@ void Runtime::connect_next(Socket *socket, std::string error) {
 
 void Runtime::end_socket(Id id, bool abort) {
     if (http_ != nullptr && http_->cancel(id)) return;
+    if (server_ != nullptr && server_->cancel(id)) return;
     if (watches_ != nullptr && watches_->stop(id)) return;
     Socket *socket = find(id);
     if (socket == nullptr || socket->state == Socket::State::Lingering) return;

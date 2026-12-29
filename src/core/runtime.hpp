@@ -35,12 +35,43 @@ struct Link {
     std::atomic<bool> held{false};       // Lua wants no more of an HTTP body for now
 };
 
+// A request that a server of ours got.
+struct Incoming {
+    std::string method, target;
+    std::string headers;  // lines
+    std::string body;
+    std::string address, local_address;
+    int port = 0, local_port = 0;
+    bool socket = false;  // asks for a WebSocket, which Runtime::accept can open
+};
+
+// Its answer.
+struct Response {
+    int status = 200;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::optional<std::string> body;    // nothing: Runtime::send_body and end_body follow
+    std::optional<std::uint64_t> size;  // of what follows then, sent in chunks if it is not known
+};
+
+struct ServeOptions {
+    std::string host;
+    int port = 0;
+    std::size_t limit = 1024;              // open connections, idle ones make room for new ones
+    std::size_t max_body = 8 * 1024 * 1024;
+    std::size_t max_head = 64 * 1024;      // url and headers
+    std::uint64_t header_timeout_ms = 15000;
+    std::uint64_t body_timeout_ms = 30000;  // without any new byte
+    std::uint64_t write_timeout_ms = 30000;  // the same for the answer
+    std::uint64_t keep_alive_timeout_ms = 60000;
+    std::uint64_t keep_alive_count = UINT64_MAX;  // requests of one connection
+};
+
 struct Event {
-    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close, Response, Result, Message, Change };
+    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close, Response, Result, Message, Change, Request };
 
     Type type;
-    Id id = 0;
-    Id peer = 0;                 // Accept: id of the new connection
+    Id id = 0;                   // Request: the server
+    Id peer = 0;                 // Accept: id of the new connection, Request: its id
     int port = 0;                // Connect, Accept, Response: status, Close of a WebSocket: code or 0
     std::string data{};          // Data: bytes, Connect / Accept: address, Close: error or empty, Response: header lines, Result: output or error, Change: name or empty
     std::shared_ptr<Link> link{};  // Accept, Data, Message
@@ -51,6 +82,7 @@ struct Event {
     std::optional<std::string> messages{};  // Result of a shader that compiled
     std::size_t held = 0;        // Result of a job: its share of Limits::memory
     bool binary = false;         // Message
+    std::shared_ptr<Incoming> request{};  // Request
 
     // what it adds to Link::unread, also empty messages take memory
     std::size_t weight() const { return data.size() + (type == Type::Message ? 64 : 0); }
@@ -109,6 +141,7 @@ struct Limits {
 };
 
 class Http;
+class HttpServer;
 class Watches;
 
 class Runtime {
@@ -148,6 +181,14 @@ public:
     bool send_message(Id id, std::string data, bool binary);
     bool close_socket(Id id, int code, std::string reason);
 
+    // An HTTP server: every request is a Request event and ends with a Close event. `close` stops it, requests that run go on.
+    ListenResult serve(ServeOptions options);
+    void configure(Id id, ServeOptions options);
+    // Once for every request, `false` if it is gone or was answered. Then send_body(), end_body(), unsent() and close() work.
+    bool respond(Id id, Response response);
+    // Turns the request into a WebSocket: Message events, send_message() and close_socket(). `false` also if it did not ask for one.
+    bool accept(Id id, Response response, bool compression, std::uint64_t max_size);
+
     // Runs the job on another thread, answered by one Result event. The views of `job` are not used, but the strings.
     // Throws std::system_error if there is no thread. 0 if Limits::memory is used up: poll, then try again.
     Id run(codec::Job job, std::string_view data, std::string_view extra);
@@ -174,6 +215,8 @@ private:
         std::shared_ptr<Link> link;
         bool open = false;     // Lua saw it connected
         bool closing = false;  // only its Close event is still of interest
+        bool asks = false;     // a request without an answer
+        bool socket = false;   // which wants to be a WebSocket
         std::optional<std::uint64_t> upload{};  // how much of a body can still be sent
     };
 
@@ -225,6 +268,7 @@ private:
     std::unordered_map<Id, Socket *> sockets_;
     std::vector<char> read_buffer_;
     std::unique_ptr<Http> http_;
+    std::unique_ptr<HttpServer> server_;
     std::unique_ptr<Watches> watches_;
     // Lua thread
     std::string root_;

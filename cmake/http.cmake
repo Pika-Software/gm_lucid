@@ -77,3 +77,12 @@ FetchContent_Declare(curl
     URL https://github.com/curl/curl/releases/download/curl-8_24_0/curl-8.24.0.tar.xz
     URL_HASH SHA256=fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174)
 FetchContent_MakeAvailable(curl)
+
+# parses what clients send to our servers. Its own CMake files would change the type of the whole build
+FetchContent_Declare(llhttp
+    URL https://github.com/nodejs/llhttp/archive/refs/tags/release/v9.5.0.tar.gz
+    URL_HASH SHA256=956d68fbe263eecd774aadc4e8880fdb380526f712745ab4ee1402d251a3b362
+    SOURCE_SUBDIR none)
+FetchContent_MakeAvailable(llhttp)
+add_library(lucid_llhttp STATIC ${llhttp_SOURCE_DIR}/src/llhttp.c ${llhttp_SOURCE_DIR}/src/http.c ${llhttp_SOURCE_DIR}/src/api.c)
+target_include_directories(lucid_llhttp SYSTEM PUBLIC ${llhttp_SOURCE_DIR}/include)

@@ -1,5 +1,6 @@
 #include "core/checksum.hpp"
 #include "core/runtime.hpp"
+#include "core/server.hpp"
 #include "core/system.hpp"
 #include "lua/bind.hpp"
 
@@ -110,6 +111,21 @@ int poll(lua_State *L) {
             lua_pushnumber(L, static_cast<double>(event->consumed));
         }
         return 4;
+    case Event::Type::Request: {
+        const Incoming &request = *event->request;
+        begin("request");
+        lua_pushnumber(L, event->peer);
+        push(L, request.method);
+        push(L, request.target);
+        push(L, request.headers);
+        push(L, request.body);
+        push(L, request.address);
+        lua_pushnumber(L, request.port);
+        push(L, request.local_address);
+        lua_pushnumber(L, request.local_port);
+        lua_pushboolean(L, request.socket);
+        return 12;
+    }
     case Event::Type::Close:
         begin("close");
         if (event->data.empty()) lua_pushnil(L);
@@ -407,6 +423,102 @@ int tcp_unsent(lua_State *L) {
     return 1;
 }
 
+#if !defined(LUCID_CLIENT)
+
+// The options of a server, those that are not there keep their defaults.
+ServeOptions check_serve(lua_State *L) {
+    if (lua_type(L, 1) != Table) throw Fault("options must be a table");
+    lua_settop(L, 1);
+    ServeOptions options;
+    const auto seconds = [&](const char *name, std::uint64_t &out) { option(L, name, [&](const char *text) { out = std::max<std::uint64_t>(check_seconds(L, text), 1); }); };
+    option(L, "host", [&](const char *name) { options.host = check_string(L, -1, name); });
+    option(L, "port", [&](const char *name) { options.port = static_cast<int>(check_integer(L, -1, name, 0, 65535)); });
+    option(L, "limit", [&](const char *name) { options.limit = static_cast<std::size_t>(check_integer(L, -1, name, 1, 65535)); });
+    option(L, "max_body", [&](const char *name) { options.max_body = static_cast<std::size_t>(check_integer(L, -1, name, 0, 2147483647)); });
+    option(L, "keep_alive_count", [&](const char *name) { options.keep_alive_count = static_cast<std::uint64_t>(check_integer(L, -1, name, 1, 9007199254740991.0)); });
+    seconds("header_timeout", options.header_timeout_ms);
+    seconds("body_timeout", options.body_timeout_ms);
+    seconds("write_timeout", options.write_timeout_ms);
+    seconds("keep_alive_timeout", options.keep_alive_timeout_ms);
+    return options;
+}
+
+// Names to a string or a list of strings.
+Response check_answer(lua_State *L, int status, int index) {
+    Response response;
+    response.status = status;
+    if (!is_none(L, index)) {
+        if (lua_type(L, index) != Table) throw Fault("headers must be a table");
+        const int top = lua_gettop(L);
+        lua_pushnil(L);
+        while (lua_next(L, index) != 0) {
+            const std::string name(check_string(L, top + 1, "names of headers"));
+            if (lua_type(L, top + 2) == Table) {
+                const std::size_t size = lua_objlen(L, top + 2);
+                for (std::size_t i = 1; i <= size; ++i) {
+                    lua_rawgeti(L, top + 2, static_cast<int>(i));
+                    response.headers.emplace_back(name, check_string(L, top + 3, "headers"));
+                    lua_settop(L, top + 2);
+                }
+            } else {
+                response.headers.emplace_back(name, check_string(L, top + 2, "headers"));
+            }
+            lua_settop(L, top + 1);
+        }
+    }
+    if (std::string error = check_response(response); !error.empty()) throw Fault(std::move(error));
+    return response;
+}
+
+// options
+int server_listen(lua_State *L) {
+    const ListenResult result = self<State>(L).runtime.serve(check_serve(L));
+    if (result.id == 0) {
+        lua_pushnil(L);
+        push(L, result.error);
+        return 2;
+    }
+    lua_pushnumber(L, result.id);
+    lua_pushnumber(L, result.port);
+    return 2;
+}
+
+// options, id
+int server_configure(lua_State *L) {
+    const Id id = static_cast<Id>(check_integer(L, 2, "id", 1, 4294967295.0));
+    self<State>(L).runtime.configure(id, check_serve(L));
+    return 0;
+}
+
+// id, status, headers?, body?
+int server_respond(lua_State *L) {
+    const Id id = check_id(L);
+    Response response = check_answer(L, static_cast<int>(check_integer(L, 2, "status", 200, 599)), 3);
+    response.body = is_none(L, 4) ? std::string() : std::string(check_string(L, 4, "body"));
+    lua_pushboolean(L, self<State>(L).runtime.respond(id, std::move(response)));
+    return 1;
+}
+
+// id, status, headers?, size?
+int server_start(lua_State *L) {
+    const Id id = check_id(L);
+    Response response = check_answer(L, static_cast<int>(check_integer(L, 2, "status", 200, 599)), 3);
+    if (!is_none(L, 4)) response.size = static_cast<std::uint64_t>(check_integer(L, 4, "size", 0, 9007199254740991.0));
+    lua_pushboolean(L, self<State>(L).runtime.respond(id, std::move(response)));
+    return 1;
+}
+
+// id, headers?, compression?, max_size?
+int server_accept(lua_State *L) {
+    const Id id = check_id(L);
+    const Response response = check_answer(L, 200, 2);
+    const std::uint64_t max_size = is_none(L, 4) ? 16 * 1024 * 1024 : static_cast<std::uint64_t>(check_integer(L, 4, "max_size", 1, 2147483647));
+    lua_pushboolean(L, self<State>(L).runtime.accept(id, response, lua_toboolean(L, 3) != 0, max_size));
+    return 1;
+}
+
+#endif
+
 // operation, path, data or target?, offset?, length?
 files::Request check_file(lua_State *L) {
     using files::Operation;
@@ -558,6 +670,15 @@ void push_library(lua_State *L, State *state) {
     set_function<tcp_abort>(L, "abort", state);
     set_function<tcp_unsent>(L, "unsent", state);
     lua_setfield(L, -2, "tcp");
+
+    // the parts of an answer, its end and WebSockets use the functions of `http` and `ws`
+    lua_createtable(L, 0, 5);
+    set_function<server_listen>(L, "listen", state);
+    set_function<server_configure>(L, "configure", state);
+    set_function<server_respond>(L, "respond", state);
+    set_function<server_start>(L, "start", state);
+    set_function<server_accept>(L, "accept", state);
+    lua_setfield(L, -2, "server");
 #endif
 
     lua_createtable(L, 0, 6);

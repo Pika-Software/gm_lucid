@@ -22,11 +22,16 @@ public:
     // `false` if the id is not a request.
     bool resume(Id id);
     bool cancel(Id id);
+    // Of a WebSocket. Nothing happens if it is closing or gone, then `send` returns `false`.
+    bool send(Id id, std::string data, bool binary);
+    void close(Id id, int code, const std::string &reason);
 
 private:
     struct Pool;
     struct Transfer;
+    struct WebSocket;
 
+    Transfer *find_open(Id id);
     Pool *pool_for(const HttpRequest &request);
     void collect(Pool *pool);
     void finish(Transfer *transfer, std::string error);

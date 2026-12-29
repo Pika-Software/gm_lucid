@@ -41,7 +41,7 @@ jobs:
         with:
           name: shader-code
           path: modules/shadercompiler/dist/c
-      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build && pip install websockets
       # newer kernels randomize more address bits than ThreadSanitizer of GCC 11 supports
       - run: sudo sysctl vm.mmap_rnd_bits=28
       - run: cmake --preset ${{ matrix.preset }}
@@ -72,6 +72,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ninja-build
       - if: runner.os == 'macOS'
         run: brew install ninja
+      - if: runner.os == 'Linux'
+        run: pip install websockets
       - run: cmake --preset ${{ matrix.target }}
       - run: cmake --build --preset ${{ matrix.target }} --parallel
       - run: ctest --test-dir build/${{ matrix.target }} --output-on-failure

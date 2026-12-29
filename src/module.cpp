@@ -73,6 +73,11 @@ int poll(lua_State *L) {
         begin("data");
         push(L, event->data);
         return 3;
+    case Event::Type::Message:
+        begin("message");
+        push(L, event->data);
+        lua_pushboolean(L, event->binary);
+        return 4;
     case Event::Type::End:
         begin("end");
         return 2;
@@ -96,9 +101,12 @@ int poll(lua_State *L) {
         return 4;
     case Event::Type::Close:
         begin("close");
-        if (event->data.empty()) return 2;
-        push(L, event->data);
-        return 3;
+        if (event->data.empty()) lua_pushnil(L);
+        else push(L, event->data);
+        if (event->port == 0) return 3;
+        lua_pushnumber(L, event->port);
+        push(L, event->url);
+        return 5;
     }
     return 0;
 }
@@ -272,7 +280,8 @@ std::uint64_t check_seconds(lua_State *L, const char *name) {
     return static_cast<std::uint64_t>(std::ceil(seconds * 1000));
 }
 
-int http_request(lua_State *L) {
+// The options of a request or a WebSocket.
+HttpRequest check_request(lua_State *L) {
     if (lua_type(L, 1) != Table) throw Fault("options must be a table");
     lua_settop(L, 1);
     HttpRequest request;
@@ -313,7 +322,37 @@ int http_request(lua_State *L) {
         }
     });
 
+    return request;
+}
+
+int http_request(lua_State *L) {
+    lua_pushnumber(L, self<State>(L).runtime.request(check_request(L)));
+    return 1;
+}
+
+int ws_connect(lua_State *L) {
+    HttpRequest request = check_request(L);
+    request.websocket = true;
+    option(L, "compression", [&](const char *) { request.compression = lua_toboolean(L, -1) != 0; });
     lua_pushnumber(L, self<State>(L).runtime.request(std::move(request)));
+    return 1;
+}
+
+// id, data, binary?
+int ws_send(lua_State *L) {
+    const Id id = check_id(L);
+    const std::string_view data = check_string(L, 2, "data");
+    lua_pushboolean(L, self<State>(L).runtime.send_message(id, std::string(data), lua_toboolean(L, 3) != 0));
+    return 1;
+}
+
+// id, code?, reason?
+int ws_close(lua_State *L) {
+    const Id id = check_id(L);
+    const int code = is_none(L, 2) ? 1000 : static_cast<int>(check_integer(L, 2, "code", 1000, 4999));
+    std::string reason;
+    if (!is_none(L, 3)) reason = check_string(L, 3, "reason");
+    lua_pushboolean(L, self<State>(L).runtime.close_socket(id, code, std::move(reason)));
     return 1;
 }
 
@@ -327,7 +366,7 @@ int tcp_unsent(lua_State *L) {
 #endif
 
 void push_library(lua_State *L, State *state) {
-    lua_createtable(L, 0, 7);
+    lua_createtable(L, 0, 8);
     lua_pushnumber(L, kVersion);
     lua_setfield(L, -2, "version");
     set_function<poll>(L, "poll", state);
@@ -368,6 +407,14 @@ void push_library(lua_State *L, State *state) {
     set_function<http_request>(L, "request", state);
     set_function<tcp_abort>(L, "cancel", state);
     lua_setfield(L, -2, "http");
+
+    lua_createtable(L, 0, 5);
+    set_function<ws_connect>(L, "connect", state);
+    set_function<ws_send>(L, "send", state);
+    set_function<ws_close>(L, "close", state);
+    set_function<tcp_abort>(L, "abort", state);
+    set_function<tcp_unsent>(L, "unsent", state);
+    lua_setfield(L, -2, "ws");
 #endif
 
 #if defined(LUCID_BENCH)

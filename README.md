@@ -5,7 +5,7 @@ The native module of [Dreamwork](https://github.com/Pika-Software/dreamwork) for
 | file | realm | contents |
 | --- | --- | --- |
 | `gmsv_lucid_<platform>.dll` | server, menu | everything |
-| `gmcl_lucid_<platform>.dll` | client | compression, checksums and shaders, no raw sockets, no HTTP |
+| `gmcl_lucid_<platform>.dll` | client | compression, checksums and shaders, no raw sockets, no HTTP, no WebSockets |
 | `lucid_shader_<platform>.dll` | all, optional | the shader compiler, without it `lucid.shader` is missing |
 
 `<platform>` is `linux64`, `win64` or `osx64`. The files go into `garrysmod/lua/bin`.
@@ -28,9 +28,10 @@ Any server a player joins can run Lua on their client, so the client build is co
 - HTTP is libcurl on the same loop, DNS for it c-ares. TLS is Schannel on Windows and mbedTLS elsewhere, always with a check of the certificate.
 - A request sends only the headers it was given and `Accept-Encoding: gzip, deflate`. Such bodies come decoded, `max_size` counts the decoded bytes. With an own `Accept-Encoding` or `Range` the body comes as sent.
 - A request can choose the address to connect to, the DNS servers and the proxy. `public_only` refuses private addresses after DNS and redirects.
+- WebSockets use the same connections, DNS, TLS and limits. The protocol is `src/core/websocket.cpp` with `permessage-deflate`, curl only moves the bytes. Pings are answered by the module, `lucid.ws.close` waits for the answer of the server.
 - Requests with own DNS servers or `public_only` share neither connections nor DNS answers with others.
 
-Dreamwork wraps this in `dreamwork.engine.tcp`, `std.http.client`, `std.compress` and `std.checksum`, use those instead of the global `lucid`.
+Dreamwork wraps this in `dreamwork.engine.tcp`, `std.http.client`, `std.WebSocket`, `std.compress` and `std.checksum`, use those instead of the global `lucid`.
 
 ## WebAssembly modules
 
@@ -55,6 +56,8 @@ cmake --preset linux64
 cmake --build --preset linux64
 ctest --test-dir build/linux64
 ```
+
+The test `websocket_python` needs the Python package `websockets`, else it is skipped.
 
 `lucid_shader` is only built after `scripts/modules.sh shadercompiler`, which makes the C code for it. It needs GCC or clang. For Windows it is built with MinGW, also next to a module from MSVC.
 

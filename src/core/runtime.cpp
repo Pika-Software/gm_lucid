@@ -180,14 +180,14 @@ std::optional<Event> Runtime::poll() {
         if (event.type == Event::Type::Accept) {
             if (usable(event.id) == nullptr) {  // the listener was closed meanwhile
                 const Id peer = event.peer;
-                post([this, peer] { close_socket(peer, true); });
+                post([this, peer] { end_socket(peer, true); });
                 continue;
             }
             known_.emplace(event.peer, Known{event.link, true});
             return event;
         }
-        if (event.type == Event::Type::Data) {
-            const std::size_t size = event.data.size();
+        if (event.type == Event::Type::Data || event.type == Event::Type::Message) {
+            const std::size_t size = event.weight();
             const std::size_t left = event.link->unread.fetch_sub(size) - size;
             if (left <= kMaxUnread / 2 && event.link->paused.exchange(false)) {
                 const Id id = event.id;
@@ -200,7 +200,8 @@ std::optional<Event> Runtime::poll() {
             }
         }
         if (usable(event.id) == nullptr) continue;
-        if (event.type == Event::Type::Connect) known_[event.id].open = true;
+        // 101 is only answered to a WebSocket
+        if (event.type == Event::Type::Connect || (event.type == Event::Type::Response && event.port == 101)) known_[event.id].open = true;
         return event;
     }
     return std::nullopt;
@@ -345,7 +346,7 @@ bool Runtime::send(Id id, std::string data) {
 bool Runtime::close(Id id, bool abort) {
     if (usable(id) == nullptr) return false;
     known_[id].closing = true;
-    post([this, id, abort] { close_socket(id, abort); });
+    post([this, id, abort] { end_socket(id, abort); });
     return true;
 }
 
@@ -366,6 +367,28 @@ Id Runtime::request(HttpRequest request) {
         http_->start(id, std::move(request), std::move(link));
     });
     return id;
+}
+
+bool Runtime::send_message(Id id, std::string data, bool binary) {
+    const Known *known = usable(id);
+    if (known == nullptr || !known->open) return false;
+    known->link->unsent += data.size();
+    post([this, id, binary, link = known->link, data = std::move(data)]() mutable {
+        if (http_ == nullptr) return;
+        // what is not sent any more is not counted either
+        const std::size_t size = data.size();
+        if (!http_->send(id, std::move(data), binary)) link->unsent -= size;
+    });
+    return true;
+}
+
+bool Runtime::close_socket(Id id, int code, std::string reason) {
+    const Known *known = usable(id);
+    if (known == nullptr || !known->open) return false;
+    post([this, id, code, reason = std::move(reason)] {
+        if (http_ != nullptr) http_->close(id, code, reason);
+    });
+    return true;
 }
 #endif
 
@@ -556,7 +579,7 @@ void Runtime::connect_next(Socket *socket, std::string error) {
     if (status != 0) connect_next(socket, describe(status));
 }
 
-void Runtime::close_socket(Id id, bool abort) {
+void Runtime::end_socket(Id id, bool abort) {
 #if defined(LUCID_HTTP)
     if (http_ != nullptr && http_->cancel(id)) return;
 #endif

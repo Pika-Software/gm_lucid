@@ -1,5 +1,7 @@
 #include "http.hpp"
 
+#include "websocket.hpp"
+
 #include <curl/curl.h>
 
 #include <cstring>
@@ -87,6 +89,14 @@ std::string check(const HttpRequest &request) {
             if (c == '\r' || c == '\n' || c == '\0') return "invalid value of the header " + name;
         }
     }
+    if (request.websocket) {
+        for (const auto &header : request.headers) {
+            for (const char *own : {"Upgrade", "Connection", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Extensions",
+                                    "Sec-WebSocket-Accept", "Content-Length", "Transfer-Encoding"}) {
+                if (same_name(header.first, own)) return "the header " + header.first + " can't be set";
+            }
+        }
+    }
     if (request.public_only && !request.proxy.empty()) return "a proxy can't be limited to public addresses";
     return {};
 }
@@ -130,6 +140,7 @@ struct Http::Pool {
     uv_timer_t *timer = nullptr;
     std::unordered_set<Watch *> watches;
     std::size_t active = 0;
+    std::vector<Id> wake;  // WebSockets with something new to send
 
     ~Pool() {
         // no socket may be closed while it is still watched
@@ -150,8 +161,12 @@ struct Http::Pool {
     void act(curl_socket_t socket, int events) {
         int running = 0;
         curl_multi_socket_action(multi, socket, events, &running);
+        wake_all();
         http->collect(this);  // may delete this pool
     }
+
+    // Not from inside of a callback of curl, these only add to `wake`.
+    void wake_all();
 
     static int on_socket(CURL *, curl_socket_t socket, int what, void *self, void *known) {
         auto *pool = static_cast<Pool *>(self);
@@ -200,6 +215,40 @@ struct Http::Pool {
     }
 };
 
+// The part of a Transfer that only a WebSocket has. curl makes the connection and moves bytes, the protocol is ours.
+struct Http::WebSocket {
+    static constexpr std::uint64_t kCloseMs = 10000;  // for the answer of the peer to a Close frame
+    static constexpr std::uint64_t kEndMs = 2000;     // for the peer to end the connection after both frames
+
+    struct Frame {
+        std::string bytes;
+        std::size_t size;  // counted in Link::unsent
+    };
+
+    std::string key, protocols;
+    ws::Encoder encoder;
+    std::unique_ptr<ws::Decoder> decoder;
+    std::deque<Frame> queue;
+    std::size_t sent = 0;     // of the first frame
+    bool open = false;
+    bool waiting = false;     // curl has to be told about new frames
+    bool closing = false;     // our Close frame is queued, the last one
+    bool done = false;        // nothing of the peer matters any more, `code`, `reason` and `error` are final
+    bool aborted = false;
+    int code = ws::kLost;
+    std::string reason, error;
+    uv_timer_t *timer = nullptr;
+
+    WebSocket() = default;
+    WebSocket(const WebSocket &) = delete;
+    WebSocket &operator=(const WebSocket &) = delete;
+    ~WebSocket() {
+        if (timer == nullptr) return;
+        timer->data = nullptr;
+        uv_close(reinterpret_cast<uv_handle_t *>(timer), [](uv_handle_t *handle) { delete reinterpret_cast<uv_timer_t *>(handle); });
+    }
+};
+
 struct Http::Transfer {
     Http *http = nullptr;
     Pool *pool = nullptr;
@@ -213,6 +262,8 @@ struct Http::Transfer {
     bool blocked = false;    // an address was refused
     bool too_large = false;
     std::uint64_t received = 0;
+    bool resting = false;    // curl was told to wait with the body
+    std::unique_ptr<WebSocket> ws;
 
     ~Transfer() {
         if (easy == nullptr) return;
@@ -232,13 +283,25 @@ struct Http::Transfer {
         // The first body byte of a stream can take long. 1xx and what may be a redirect are not the answer yet.
         long status = 0;
         curl_easy_getinfo(transfer->easy, CURLINFO_RESPONSE_CODE, &status);
+        if (transfer->ws != nullptr) return status != 101 || transfer->open_socket() ? size : 0;
         if (status >= 200 && (status < 300 || status >= 400 || transfer->request.redirects == 0)) transfer->http->emit_response(transfer);
         return size;
     }
 
     static std::size_t on_body(char *data, std::size_t, std::size_t size, void *self) {
         auto *transfer = static_cast<Transfer *>(self);
-        if (transfer->link->paused) return CURL_WRITEFUNC_PAUSE;  // the same bytes come again
+        if (transfer->ws != nullptr && transfer->ws->done) return size;
+        if (transfer->link->paused) {
+            transfer->resting = true;
+            return CURL_WRITEFUNC_PAUSE;  // the same bytes come again
+        }
+        if (transfer->ws != nullptr) {
+            // bytes in front of the 101 are the body of a refusal
+            if (transfer->ws->open && !transfer->ws->decoder->feed({data, size})) {
+                transfer->fail_socket(transfer->ws->decoder->code(), transfer->ws->decoder->error());
+            }
+            return size;
+        }
         if (!transfer->responded) transfer->http->emit_response(transfer);
 
         transfer->received += size;
@@ -255,6 +318,95 @@ struct Http::Transfer {
         if (transfer->link->unread.fetch_add(size) + size >= Runtime::kMaxUnread) transfer->link->paused = true;
         transfer->http->emit_(std::move(event));
         return size;
+    }
+
+    static std::size_t on_send(char *to, std::size_t, std::size_t room, void *self) {
+        auto *transfer = static_cast<Transfer *>(self);
+        WebSocket &ws = *transfer->ws;
+        std::size_t used = 0;
+        while (used < room && !ws.queue.empty()) {
+            const WebSocket::Frame &frame = ws.queue.front();
+            const std::size_t size = std::min(room - used, frame.bytes.size() - ws.sent);
+            std::memcpy(to + used, frame.bytes.data() + ws.sent, size);
+            used += size;
+            ws.sent += size;
+            if (ws.sent != frame.bytes.size()) break;
+            transfer->link->unsent -= frame.size;
+            ws.queue.pop_front();
+            ws.sent = 0;
+        }
+        if (used != 0 || (ws.done && ws.closing)) return used;  // 0: that was all
+        ws.waiting = true;
+        return CURL_READFUNC_PAUSE;
+    }
+
+    void deadline(std::uint64_t ms) {
+        uv_timer_start(ws->timer, [](uv_timer_t *timer) {
+            auto *late = static_cast<Transfer *>(timer->data);
+            if (late != nullptr) late->http->finish(late, late->ws->open ? "the server did not answer the close frame" : "the handshake took too long");
+        }, ms, 0);
+    }
+
+    // The server sent 101.
+    bool open_socket() {
+        ws::Compression compression;
+        ws->error = ws::check_answer(headers, ws->key, ws->protocols, request.compression, compression);
+        ws::Decoder::Handler handler;
+        handler.message = [this](std::string data, bool binary) {
+            Event event{Event::Type::Message};
+            event.id = id;
+            event.data = std::move(data);
+            event.binary = binary;
+            event.link = link;
+            const std::size_t size = event.weight();
+            if (link->unread.fetch_add(size) + size >= Runtime::kMaxUnread) link->paused = true;
+            http->emit_(std::move(event));
+        };
+        handler.control = [this](ws::Op op, std::string_view payload) { on_control(op, payload); };
+        ws->decoder = std::make_unique<ws::Decoder>(std::move(handler), request.max_size);
+        if (ws->error.empty() && compression.enabled && !(ws->encoder.compress(compression) && ws->decoder->compress(compression))) ws->error = "out of memory";
+        if (!ws->error.empty()) {
+            ws->done = true;
+            return false;
+        }
+        ws->open = true;
+        uv_timer_stop(ws->timer);
+        http->emit_response(this);
+        return true;
+    }
+
+    void queue_frame(std::string bytes, std::size_t size) {
+        ws->queue.push_back({std::move(bytes), size});
+        if (pool != nullptr) pool->wake.push_back(id);
+    }
+
+    void queue_close(int code, std::string_view reason) {
+        if (ws->closing) return;
+        ws->closing = true;
+        queue_frame(ws->encoder.control(ws::Op::Close, ws::write_close(code, reason)), 0);
+    }
+
+    void on_control(ws::Op op, std::string_view payload) {
+        if (op == ws::Op::Ping && !ws->closing) queue_frame(ws->encoder.control(ws::Op::Pong, payload), 0);
+        if (op != ws::Op::Close) return;
+        ws::CloseReason answer = ws::read_close(payload);
+        queue_close(answer.code, {});
+        end_socket(answer.code, std::move(answer.text), {});
+    }
+
+    void fail_socket(int code, std::string error) {
+        queue_close(code, error);
+        end_socket(code, {}, std::move(error));
+    }
+
+    // Both sides are done: what is queued still goes out, then the server ends the connection.
+    void end_socket(int code, std::string reason, std::string error) {
+        ws->done = true;
+        ws->code = code;
+        ws->reason = std::move(reason);
+        ws->error = std::move(error);
+        if (pool != nullptr) pool->wake.push_back(id);
+        deadline(WebSocket::kEndMs);
     }
 
     // The last moment before a connection: names are resolved, redirects followed.
@@ -276,6 +428,18 @@ struct Http::Transfer {
     }
 };
 
+void Http::Pool::wake_all() {
+    for (std::size_t i = 0; i < wake.size(); ++i) {
+        const auto found = http->transfers_.find(wake[i]);
+        if (found == http->transfers_.end()) continue;
+        Transfer &transfer = *found->second;
+        if (!transfer.ws->waiting) continue;
+        transfer.ws->waiting = false;
+        curl_easy_pause(transfer.easy, transfer.resting ? CURLPAUSE_RECV : CURLPAUSE_CONT);
+    }
+    wake.clear();
+}
+
 Http::Http(uv_loop_t *loop, Emit emit) : loop_(loop), emit_(std::move(emit)) {
     std::lock_guard<std::mutex> lock(global_mutex);
     if (global_users++ == 0) {
@@ -293,7 +457,8 @@ Http::~Http() {
 }
 
 Http::Pool *Http::pool_for(const HttpRequest &request) {
-    const std::string key = (request.public_only ? "public " : "") + request.dns;
+    // sockets stay for long, they may not use up the connections of requests
+    const std::string key = std::string(request.websocket ? "ws " : "") + (request.public_only ? "public " : "") + request.dns;
     std::unique_ptr<Pool> &slot = pools_[key];
     if (slot == nullptr) {
         CURLM *multi = curl_multi_init();
@@ -312,8 +477,8 @@ Http::Pool *Http::pool_for(const HttpRequest &request) {
         curl_multi_setopt(multi, CURLMOPT_SOCKETDATA, slot.get());
         curl_multi_setopt(multi, CURLMOPT_TIMERFUNCTION, Pool::on_timer);
         curl_multi_setopt(multi, CURLMOPT_TIMERDATA, slot.get());
-        curl_multi_setopt(multi, CURLMOPT_MAX_HOST_CONNECTIONS, 16L);
-        curl_multi_setopt(multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, 256L);
+        curl_multi_setopt(multi, CURLMOPT_MAX_HOST_CONNECTIONS, request.websocket ? 0L : 16L);
+        curl_multi_setopt(multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, request.websocket ? 1024L : 256L);
     }
     return slot.get();
 }
@@ -328,6 +493,16 @@ void Http::start(Id id, HttpRequest request, std::shared_ptr<Link> link) {
     transfers_.emplace(id, std::move(owned));
 
     const HttpRequest &wanted = transfer->request;
+    if (wanted.websocket) {
+        transfer->ws = std::make_unique<WebSocket>();
+        transfer->ws->timer = new uv_timer_t;
+        uv_timer_init(loop_, transfer->ws->timer);
+        transfer->ws->timer->data = transfer;
+        transfer->ws->key = ws::make_key();
+        for (const auto &[name, value] : wanted.headers) {
+            if (same_name(name, "Sec-WebSocket-Protocol")) transfer->ws->protocols += value + ",";
+        }
+    }
     if (std::string error = error_.empty() ? check(wanted) : error_; !error.empty()) {
         finish(transfer, std::move(error));
         return;
@@ -356,7 +531,7 @@ void Http::start(Id id, HttpRequest request, std::shared_ptr<Link> link) {
     set(CURLOPT_OPENSOCKETDATA, static_cast<void *>(transfer));
 
     set(CURLOPT_URL, wanted.url.c_str());
-    set(CURLOPT_PROTOCOLS_STR, "http,https");
+    set(CURLOPT_PROTOCOLS_STR, wanted.websocket ? "ws,wss" : "http,https");
     set(CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
     set(CURLOPT_FOLLOWLOCATION, wanted.redirects > 0 ? static_cast<long>(CURLFOLLOW_OBEYCODE) : 0L);
     set(CURLOPT_MAXREDIRS, static_cast<long>(wanted.redirects));
@@ -381,7 +556,14 @@ void Http::start(Id id, HttpRequest request, std::shared_ptr<Link> link) {
         if (!certificates.empty()) set(CURLOPT_CAINFO, certificates.c_str());
     }
 
-    if (wanted.method == "HEAD") {
+    if (wanted.websocket) {
+        set(CURLOPT_WS_OPTIONS, static_cast<long>(CURLWS_RAW_MODE));
+        set(CURLOPT_UPLOAD, 1L);
+        set(CURLOPT_READFUNCTION, Transfer::on_send);
+        set(CURLOPT_READDATA, static_cast<void *>(transfer));
+        set(CURLOPT_TCP_KEEPALIVE, 1L);
+        transfer->deadline(wanted.connect_timeout_ms);
+    } else if (wanted.method == "HEAD") {
         set(CURLOPT_NOBODY, 1L);
     } else {
         if (wanted.body) {
@@ -412,7 +594,12 @@ void Http::start(Id id, HttpRequest request, std::shared_ptr<Link> link) {
     if (!has_accept) headers.add("Accept:");
     if (!has_expect) headers.add("Expect:");
     set(CURLOPT_HTTPHEADER, headers.head);
-    if (!wants_raw) set(CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
+    if (wanted.websocket) {
+        headers.add("Sec-WebSocket-Key: " + transfer->ws->key);
+        if (wanted.compression) headers.add(std::string("Sec-WebSocket-Extensions: ") + ws::kOffer);
+        set(CURLOPT_HTTPHEADER, headers.head);
+    }
+    if (!wants_raw && !wanted.websocket) set(CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
 
     List connect;
     for (const std::string &rule : wanted.connect) connect.add(rule);
@@ -432,13 +619,47 @@ void Http::start(Id id, HttpRequest request, std::shared_ptr<Link> link) {
 bool Http::resume(Id id) {
     const auto found = transfers_.find(id);
     if (found == transfers_.end()) return false;
-    if (found->second->easy != nullptr) curl_easy_pause(found->second->easy, CURLPAUSE_CONT);
+    Transfer &transfer = *found->second;
+    transfer.resting = false;
+    if (transfer.ws != nullptr) transfer.ws->waiting = false;
+    if (transfer.easy != nullptr) curl_easy_pause(transfer.easy, CURLPAUSE_CONT);
+    if (transfer.pool != nullptr) transfer.pool->wake_all();
     return true;
+}
+
+Http::Transfer *Http::find_open(Id id) {
+    const auto found = transfers_.find(id);
+    if (found == transfers_.end() || found->second->ws == nullptr) return nullptr;
+    const WebSocket &ws = *found->second->ws;
+    return ws.open && !ws.closing && !ws.done ? found->second.get() : nullptr;
+}
+
+bool Http::send(Id id, std::string data, bool binary) {
+    Transfer *transfer = find_open(id);
+    if (transfer == nullptr) return false;
+    std::string frame = transfer->ws->encoder.message(data, binary);
+    if (frame.empty()) {
+        transfer->fail_socket(1011, "out of memory");
+        transfer->pool->wake_all();
+        return false;
+    }
+    transfer->queue_frame(std::move(frame), data.size());
+    transfer->pool->wake_all();
+    return true;
+}
+
+void Http::close(Id id, int code, const std::string &reason) {
+    Transfer *transfer = find_open(id);
+    if (transfer == nullptr) return;
+    transfer->queue_close(code, reason);
+    transfer->deadline(WebSocket::kCloseMs);
+    transfer->pool->wake_all();
 }
 
 bool Http::cancel(Id id) {
     const auto found = transfers_.find(id);
     if (found == transfers_.end()) return false;
+    if (found->second->ws != nullptr) found->second->ws->aborted = true;
     finish(found->second.get(), {});
     return true;
 }
@@ -459,7 +680,7 @@ void Http::collect(Pool *pool) {
             if (transfer->too_large) error = "the response is larger than " + std::to_string(transfer->request.max_size) + " bytes";
             else if (transfer->blocked && code == CURLE_COULDNT_CONNECT) error = "the address is not public";
             else error = transfer->error[0] != '\0' ? transfer->error : curl_easy_strerror(code);
-        } else if (!transfer->responded) {
+        } else if (!transfer->responded && transfer->ws == nullptr) {
             emit_response(transfer);
         }
         finish(transfer, std::move(error));
@@ -489,6 +710,15 @@ void Http::finish(Transfer *transfer, std::string error) {
     Event event{Event::Type::Close};
     event.id = transfer->id;
     event.data = std::move(error);
+    if (const WebSocket *ws = transfer->ws.get(); ws != nullptr && !ws->aborted) {
+        event.port = ws->code;
+        if (ws->done) {
+            event.data = ws->error;
+            event.url = ws->reason;
+        } else if (event.data.empty()) {
+            event.data = "the connection ended without a close frame";
+        }
+    }
 
     Pool *pool = transfer->pool;
     transfers_.erase(transfer->id);

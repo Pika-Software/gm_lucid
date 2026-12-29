@@ -33,7 +33,7 @@
       devShells.${system} = {
         # the native module
         default = pkgs.mkShell {
-          packages = with pkgs; [ cmake ninja patchelf clang-tools openssl python3 nodejs ];
+          packages = with pkgs; [ cmake ninja patchelf clang-tools openssl (python3.withPackages (ps: [ ps.websockets ])) nodejs ];
           # the game brings its own libraries, no paths of the Nix store in the module
           NIX_DONT_SET_RPATH = "1";
           # the runtimes of the sanitizers

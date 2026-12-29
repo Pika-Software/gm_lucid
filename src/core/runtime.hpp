@@ -34,19 +34,23 @@ struct Link {
 };
 
 struct Event {
-    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close, Response, Result };
+    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close, Response, Result, Message };
 
     Type type;
     Id id = 0;
     Id peer = 0;                 // Accept: id of the new connection
-    int port = 0;                // Connect, Accept, Response: status
+    int port = 0;                // Connect, Accept, Response: status, Close of a WebSocket: code or 0
     std::string data{};          // Data: bytes, Connect / Accept: address, Close: error or empty, Response: header lines, Result: output or error
-    std::shared_ptr<Link> link{};  // Accept, Data
-    std::string url{};           // Response: after redirects
+    std::shared_ptr<Link> link{};  // Accept, Data, Message
+    std::string url{};           // Response: after redirects, Close of a WebSocket: reason
     std::string address{};       // Response: IP that answered
     bool failed = false;         // Result
     std::size_t consumed = 0;    // Result of codec
     std::optional<std::string> messages{};  // Result of a shader that compiled
+    bool binary = false;         // Message
+
+    // what it adds to Link::unread, also empty messages take memory
+    std::size_t weight() const { return data.size() + (type == Type::Message ? 64 : 0); }
 };
 
 // One HTTP exchange. Answers: Response, any number of Data, Close ( without error: the body is complete ).
@@ -66,6 +70,10 @@ struct HttpRequest {
     std::string ca;                // PEM, only for the tests: Lua always gets the certificates of the system
     std::string proxy;             // the environment is never used
     bool public_only = false;      // refuses every address that is not on the public internet
+    // A WebSocket: ws:// or wss://, no method, body, timeout and redirects. `connect_timeout_ms` is for the whole handshake,
+    // `max_size` for one message. Answers: Response ( 101 ), any number of Message, Close.
+    bool websocket = false;
+    bool compression = false;      // offers permessage-deflate
 };
 
 struct ListenOptions {
@@ -108,6 +116,9 @@ public:
 #if defined(LUCID_HTTP)
     // `close` cancels.
     Id request(HttpRequest request);
+    // Of a WebSocket, `false` if it is not open. Messages still come until the Close event.
+    bool send_message(Id id, std::string data, bool binary);
+    bool close_socket(Id id, int code, std::string reason);
 #endif
 
     // Runs the job on another thread, answered by one Result event. The views of `job` are not used, but the strings.
@@ -145,7 +156,7 @@ private:
     void connect_next(Socket *socket, std::string error);
     void finish(Socket *socket, std::string error);
     void try_finish_linger(Socket *socket);
-    void close_socket(Id id, bool abort);
+    void end_socket(Id id, bool abort);
 
     uv_loop_t loop_{};
     uv_async_t wake_{};

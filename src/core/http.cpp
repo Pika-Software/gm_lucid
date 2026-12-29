@@ -97,6 +97,14 @@ std::string check(const HttpRequest &request) {
             }
         }
     }
+    if (request.stream && (request.body || request.websocket || request.method == "GET" || request.method == "HEAD")) {
+        return "this request can't have a body that comes later";
+    }
+    if (request.stream) {
+        for (const auto &header : request.headers) {
+            if (same_name(header.first, "Content-Length") || same_name(header.first, "Transfer-Encoding")) return "the header " + header.first + " can't be set";
+        }
+    }
     if (request.public_only && !request.proxy.empty()) return "a proxy can't be limited to public addresses";
     return {};
 }
@@ -140,7 +148,7 @@ struct Http::Pool {
     uv_timer_t *timer = nullptr;
     std::unordered_set<Watch *> watches;
     std::size_t active = 0;
-    std::vector<Id> wake;  // WebSockets with something new to send
+    std::vector<Id> wake;  // WebSockets and uploads with something new to send
 
     ~Pool() {
         // no socket may be closed while it is still watched
@@ -231,7 +239,6 @@ struct Http::WebSocket {
     std::deque<Frame> queue;
     std::size_t sent = 0;     // of the first frame
     bool open = false;
-    bool waiting = false;     // curl has to be told about new frames
     bool closing = false;     // our Close frame is queued, the last one
     bool done = false;        // nothing of the peer matters any more, `code`, `reason` and `error` are final
     bool aborted = false;
@@ -249,6 +256,13 @@ struct Http::WebSocket {
     }
 };
 
+// The body of a request that comes piece by piece.
+struct Http::Upload {
+    std::deque<std::string> queue;
+    std::size_t sent = 0;  // of the first piece
+    bool ended = false;
+};
+
 struct Http::Transfer {
     Http *http = nullptr;
     Pool *pool = nullptr;
@@ -263,7 +277,9 @@ struct Http::Transfer {
     bool too_large = false;
     std::uint64_t received = 0;
     bool resting = false;    // curl was told to wait with the body
+    bool waiting = false;    // curl has to be told about new data to send
     std::unique_ptr<WebSocket> ws;
+    std::unique_ptr<Upload> upload;
 
     ~Transfer() {
         if (easy == nullptr) return;
@@ -291,7 +307,7 @@ struct Http::Transfer {
     static std::size_t on_body(char *data, std::size_t, std::size_t size, void *self) {
         auto *transfer = static_cast<Transfer *>(self);
         if (transfer->ws != nullptr && transfer->ws->done) return size;
-        if (transfer->link->paused) {
+        if (transfer->link->paused || transfer->link->held) {
             transfer->resting = true;
             return CURL_WRITEFUNC_PAUSE;  // the same bytes come again
         }
@@ -320,6 +336,26 @@ struct Http::Transfer {
         return size;
     }
 
+    static std::size_t on_upload(char *to, std::size_t, std::size_t room, void *self) {
+        auto *transfer = static_cast<Transfer *>(self);
+        Upload &upload = *transfer->upload;
+        std::size_t used = 0;
+        while (used < room && !upload.queue.empty()) {
+            const std::string &piece = upload.queue.front();
+            const std::size_t size = std::min(room - used, piece.size() - upload.sent);
+            std::memcpy(to + used, piece.data() + upload.sent, size);
+            used += size;
+            upload.sent += size;
+            transfer->link->unsent -= size;
+            if (upload.sent != piece.size()) break;
+            upload.queue.pop_front();
+            upload.sent = 0;
+        }
+        if (used != 0 || upload.ended) return used;  // 0: that was all
+        transfer->waiting = true;
+        return CURL_READFUNC_PAUSE;
+    }
+
     static std::size_t on_send(char *to, std::size_t, std::size_t room, void *self) {
         auto *transfer = static_cast<Transfer *>(self);
         WebSocket &ws = *transfer->ws;
@@ -336,7 +372,7 @@ struct Http::Transfer {
             ws.sent = 0;
         }
         if (used != 0 || (ws.done && ws.closing)) return used;  // 0: that was all
-        ws.waiting = true;
+        transfer->waiting = true;
         return CURL_READFUNC_PAUSE;
     }
 
@@ -433,8 +469,8 @@ void Http::Pool::wake_all() {
         const auto found = http->transfers_.find(wake[i]);
         if (found == http->transfers_.end()) continue;
         Transfer &transfer = *found->second;
-        if (!transfer.ws->waiting) continue;
-        transfer.ws->waiting = false;
+        if (!transfer.waiting) continue;
+        transfer.waiting = false;
         curl_easy_pause(transfer.easy, transfer.resting ? CURLPAUSE_RECV : CURLPAUSE_CONT);
     }
     wake.clear();
@@ -563,6 +599,15 @@ void Http::start(Id id, HttpRequest request, std::shared_ptr<Link> link) {
         set(CURLOPT_READDATA, static_cast<void *>(transfer));
         set(CURLOPT_TCP_KEEPALIVE, 1L);
         transfer->deadline(wanted.connect_timeout_ms);
+    } else if (wanted.stream) {
+        transfer->upload = std::make_unique<Upload>();
+        set(CURLOPT_UPLOAD, 1L);
+        set(CURLOPT_INFILESIZE_LARGE, wanted.body_size ? static_cast<curl_off_t>(*wanted.body_size) : static_cast<curl_off_t>(-1));
+        set(CURLOPT_READFUNCTION, Transfer::on_upload);
+        set(CURLOPT_READDATA, static_cast<void *>(transfer));
+        // an old connection can turn out to be dead after a part of the body was sent, which can't be sent again
+        set(CURLOPT_FRESH_CONNECT, 1L);
+        if (wanted.method != "PUT") set(CURLOPT_CUSTOMREQUEST, wanted.method.c_str());
     } else if (wanted.method == "HEAD") {
         set(CURLOPT_NOBODY, 1L);
     } else {
@@ -621,7 +666,7 @@ bool Http::resume(Id id) {
     if (found == transfers_.end()) return false;
     Transfer &transfer = *found->second;
     transfer.resting = false;
-    if (transfer.ws != nullptr) transfer.ws->waiting = false;
+    transfer.waiting = false;
     if (transfer.easy != nullptr) curl_easy_pause(transfer.easy, CURLPAUSE_CONT);
     if (transfer.pool != nullptr) transfer.pool->wake_all();
     return true;
@@ -632,6 +677,23 @@ Http::Transfer *Http::find_open(Id id) {
     if (found == transfers_.end() || found->second->ws == nullptr) return nullptr;
     const WebSocket &ws = *found->second->ws;
     return ws.open && !ws.closing && !ws.done ? found->second.get() : nullptr;
+}
+
+bool Http::send_body(Id id, std::string data) {
+    const auto found = transfers_.find(id);
+    if (found == transfers_.end() || found->second->upload == nullptr || found->second->pool == nullptr) return false;
+    found->second->upload->queue.push_back(std::move(data));
+    found->second->pool->wake.push_back(id);
+    found->second->pool->wake_all();
+    return true;
+}
+
+void Http::end_body(Id id) {
+    const auto found = transfers_.find(id);
+    if (found == transfers_.end() || found->second->upload == nullptr || found->second->pool == nullptr) return;
+    found->second->upload->ended = true;
+    found->second->pool->wake.push_back(id);
+    found->second->pool->wake_all();
 }
 
 bool Http::send(Id id, std::string data, bool binary) {

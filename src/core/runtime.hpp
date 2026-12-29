@@ -32,6 +32,7 @@ struct Link {
     std::atomic<std::size_t> unread{0};  // received, not polled yet
     std::atomic<std::size_t> unsent{0};  // given to send(), not written yet
     std::atomic<bool> paused{false};     // reading stopped because of `unread`
+    std::atomic<bool> held{false};       // Lua wants no more of an HTTP body for now
 };
 
 struct Event {
@@ -61,6 +62,10 @@ struct HttpRequest {
     std::string method = "GET";
     std::vector<std::pair<std::string, std::string>> headers;  // sent as given, nothing else identifies us
     std::optional<std::string> body;
+    // The body comes later, by Runtime::send_body. Sent in chunks if `body_size` is not known before. No redirect with 307 or
+    // 308 can be followed then: the body is gone.
+    bool stream = false;
+    std::optional<std::uint64_t> body_size;
     std::uint64_t timeout_ms = 0;  // everything together, 0 is no limit ( event streams )
     std::uint64_t connect_timeout_ms = 30000;
     int redirects = 0;             // how many are followed
@@ -118,6 +123,11 @@ public:
 #if defined(LUCID_HTTP)
     // `close` cancels.
     Id request(HttpRequest request);
+    // Of a request with `stream`, from the start on. `false` if it ended or this is more than `body_size`.
+    bool send_body(Id id, std::string data);
+    bool end_body(Id id);
+    // Stops reading the body until `pause` is false. A bit more can still come.
+    bool pause(Id id, bool on);
     // Of a WebSocket, `false` if it is not open. Messages still come until the Close event.
     bool send_message(Id id, std::string data, bool binary);
     bool close_socket(Id id, int code, std::string reason);
@@ -150,6 +160,7 @@ private:
         std::shared_ptr<Link> link;
         bool open = false;     // Lua saw it connected
         bool closing = false;  // only its Close event is still of interest
+        std::optional<std::uint64_t> upload{};  // how much of a body can still be sent
     };
 
     using Task = std::function<void()>;

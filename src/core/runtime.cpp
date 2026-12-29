@@ -368,13 +368,48 @@ std::optional<std::size_t> Runtime::unsent(Id id) const {
 Id Runtime::request(HttpRequest request) {
     const Id id = next_id_++;
     auto link = std::make_shared<Link>();
-    known_.emplace(id, Known{link});
+    Known &known = known_.emplace(id, Known{link}).first->second;
+    if (request.stream) known.upload = request.body_size.value_or(UINT64_MAX);
     post([this, id, link, request = std::move(request)]() mutable {
         if (stopping_) return;
         if (http_ == nullptr) http_ = std::make_unique<Http>(&loop_, [this](Event event) { emit(std::move(event)); });
         http_->start(id, std::move(request), std::move(link));
     });
     return id;
+}
+
+bool Runtime::send_body(Id id, std::string data) {
+    if (usable(id) == nullptr) return false;
+    Known &known = known_[id];
+    if (!known.upload || *known.upload < data.size()) return false;
+    if (data.empty()) return true;
+    *known.upload -= data.size();
+    known.link->unsent += data.size();
+    post([this, id, link = known.link, data = std::move(data)]() mutable {
+        const std::size_t size = data.size();
+        if (http_ == nullptr || !http_->send_body(id, std::move(data))) link->unsent -= size;
+    });
+    return true;
+}
+
+bool Runtime::end_body(Id id) {
+    if (usable(id) == nullptr || !known_[id].upload) return false;
+    known_[id].upload.reset();
+    post([this, id] {
+        if (http_ != nullptr) http_->end_body(id);
+    });
+    return true;
+}
+
+bool Runtime::pause(Id id, bool on) {
+    const Known *known = usable(id);
+    if (known == nullptr || known->link == nullptr) return false;
+    if (known->link->held.exchange(on) && !on) {
+        post([this, id] {
+            if (http_ != nullptr) http_->resume(id);
+        });
+    }
+    return true;
 }
 
 bool Runtime::send_message(Id id, std::string data, bool binary) {

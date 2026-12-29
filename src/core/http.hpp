@@ -22,6 +22,9 @@ public:
     // `false` if the id is not a request.
     bool resume(Id id);
     bool cancel(Id id);
+    // Of a request with `stream`. `false` if it is gone.
+    bool send_body(Id id, std::string data);
+    void end_body(Id id);
     // Of a WebSocket. Nothing happens if it is closing or gone, then `send` returns `false`.
     bool send(Id id, std::string data, bool binary);
     void close(Id id, int code, const std::string &reason);
@@ -30,6 +33,7 @@ private:
     struct Pool;
     struct Transfer;
     struct WebSocket;
+    struct Upload;
 
     Transfer *find_open(Id id);
     Pool *pool_for(const HttpRequest &request);

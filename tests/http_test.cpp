@@ -327,6 +327,114 @@ void stream() {
     CHECK(result.error.empty() && result.responses == 0);
 }
 
+// The body comes piece by piece. The test server reads only bodies with a length, so the chunks go to a bare listener.
+void upload() {
+    Runtime runtime;
+    const auto start = [&](const std::string &url, std::optional<std::uint64_t> size) {
+        HttpRequest request = to(url);
+        request.method = "POST";
+        request.stream = true;
+        request.body_size = size;
+        return runtime.request(std::move(request));
+    };
+    std::string body(9 << 20, 'a');
+    for (std::size_t i = 0; i < body.size(); ++i) body[i] = static_cast<char>(i * 7 + (i >> 11));
+
+    Server echo([](const std::string &input) { return answer(input.substr(input.find("\r\n\r\n") + 4)); });
+    Id id = start(echo.url(), body.size());
+    for (std::size_t i = 0; i < body.size(); i += 1 << 20) {
+        CHECK(runtime.send_body(id, body.substr(i, 1 << 20)));
+        if (i < 3 << 20) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(!runtime.send_body(id, "x"));  // more than was announced
+    CHECK(runtime.end_body(id) && !runtime.end_body(id) && !runtime.send_body(id, ""));
+    Result result = wait(runtime, id);
+    CHECK(result.error.empty() && result.status == 200 && result.body == body);
+
+    // without a size
+    Runtime server;
+    const ListenResult listener = server.listen({"127.0.0.1", 0});
+    id = start("http://127.0.0.1:" + std::to_string(listener.port) + "/", std::nullopt);
+    std::string input;
+    Id peer = 0;
+    const auto receive = [&](const std::string &until) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (input.find(until) == std::string::npos && std::chrono::steady_clock::now() < end) {
+            const auto event = server.poll();
+            if (!event) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            else if (event->type == Type::Accept) peer = event->peer;
+            else if (event->type == Type::Data) input += event->data;
+        }
+        CHECK(input.find(until) != std::string::npos);
+    };
+    receive("\r\n\r\n");
+    CHECK(input.find("Transfer-Encoding: chunked\r\n") != std::string::npos && input.find("Expect") == std::string::npos);
+    CHECK(runtime.send_body(id, "one"));
+    receive("3\r\none\r\n");  // at once, not at the end
+    CHECK(runtime.unsent(id) == 0u);
+    CHECK(runtime.send_body(id, "three"));
+    receive("5\r\nthree\r\n");
+    CHECK(runtime.end_body(id));
+    receive("\r\n0\r\n\r\n");
+    server.send(peer, answer("done"));
+    result = wait(runtime, id);
+    CHECK(result.error.empty() && result.body == "done");
+
+    // the body is shorter than it should be, never ends, or nobody wants it
+    id = start(echo.url(), 10);
+    runtime.send_body(id, "short");
+    runtime.end_body(id);
+    CHECK(!wait(runtime, id).error.empty());
+    id = start(echo.url(), std::nullopt);
+    runtime.send_body(id, "x");
+    CHECK(runtime.close(id, true) && !runtime.send_body(id, "x"));
+    CHECK(wait(runtime, id).closed);
+    id = start("http://127.0.0.1:1/", std::nullopt);
+    runtime.send_body(id, body);
+    CHECK(!wait(runtime, id).error.empty() && !runtime.send_body(id, "x"));
+
+    Server early([](const std::string &) { return answer("no", "413 Payload Too Large"); });
+    id = start(early.url(), std::nullopt);
+    result = wait(runtime, id);
+    CHECK(result.status == 413 && result.body == "no");
+
+    for (const char *method : {"GET", "HEAD"}) {
+        HttpRequest request = to(echo.url());
+        request.method = method;
+        request.stream = true;
+        CHECK(!get(runtime, std::move(request)).error.empty());
+    }
+    id = runtime.request(to(echo.url()));
+    CHECK(!runtime.send_body(id, "x") && !runtime.end_body(id));
+    wait(runtime, id);
+}
+
+// Lua can stop the body for a while.
+void pause() {
+    const std::string body(20 << 20, 'p');
+    Server server([&](const std::string &) { return answer(body); });
+    Runtime runtime;
+    const Id id = runtime.request(to(server.url()));
+    CHECK(runtime.pause(id, true));
+    std::size_t size = 0;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (std::chrono::steady_clock::now() < end) {
+        const auto event = runtime.poll();
+        if (event && event->type == Type::Data) size += event->data.size();
+    }
+    CHECK(size < 1 << 20);
+    CHECK(runtime.pause(id, false));
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    bool closed = false;
+    while (!closed && std::chrono::steady_clock::now() < limit) {
+        const auto event = runtime.poll();
+        if (event && event->type == Type::Data) size += event->data.size();
+        if (event && event->type == Type::Close) closed = event->data.empty();
+    }
+    CHECK(closed && size == body.size());
+    CHECK(!runtime.pause(id, true));
+}
+
 void many() {
     Server server([](const std::string &request) { return answer(request.substr(4, request.find(' ', 4) - 4)); }, true);
     Runtime runtime;
@@ -433,7 +541,7 @@ int main(int argc, char **argv) {
     if (argc > 2 && std::strcmp(argv[1], "--get") == 0) return fetch(argc, argv);
     const std::pair<const char *, void (*)()> tests[] = {
         {"simple", simple}, {"control", control}, {"methods", methods}, {"redirects", redirects}, {"compressed", compressed}, {"refused_input", refused_input},
-        {"failing", failing}, {"large", large}, {"stream", stream}, {"many", many}, {"addresses", addresses},
+        {"failing", failing}, {"large", large}, {"stream", stream}, {"upload", upload}, {"pause", pause}, {"many", many}, {"addresses", addresses},
         {"public_only", public_only}, {"shutdown", shutdown},
     };
     for (const auto &[label, test] : tests) {

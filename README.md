@@ -28,6 +28,8 @@ Any server a player joins can run Lua on their client, so the client build is co
 - HTTP is libcurl on the same loop, DNS for it c-ares. TLS is Schannel on Windows and mbedTLS elsewhere, always with a check of the certificate.
 - A request sends only the headers it was given and `Accept-Encoding: gzip, deflate`. Such bodies come decoded, `max_size` counts the decoded bytes. With an own `Accept-Encoding` or `Range` the body comes as sent.
 - A request can choose the address to connect to, the DNS servers and the proxy. `public_only` refuses private addresses after DNS and redirects.
+- The body of a request can be sent piece by piece ( `stream` ), and receiving can be paused, so neither has to fit into memory.
+- `file:` URLs never reach curl, not by a redirect either. Dreamwork answers them itself from its own file system.
 - WebSockets use the same connections, DNS, TLS and limits. The protocol is `src/core/websocket.cpp` with `permessage-deflate`, curl only moves the bytes. Pings are answered by the module, `lucid.ws.close` waits for the answer of the server.
 - Files: `lucid.fs` works in the `garrysmod` folder that the module was loaded from, Lua can neither name nor choose another one. Everything there can be read, only `data/` can be changed, and programs ( `exe`, `dll`, `so`, ... ) can't be written. Links that the owner of the server made are followed, deleting a folder never goes through them.
 - `write` replaces a file at once. Operations on the same file keep their order, on whatever thread they run, and all of them are done before the module is unloaded.

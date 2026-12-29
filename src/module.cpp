@@ -330,7 +330,27 @@ HttpRequest check_request(lua_State *L) {
 }
 
 int http_request(lua_State *L) {
-    lua_pushnumber(L, self<State>(L).runtime.request(check_request(L)));
+    HttpRequest request = check_request(L);
+    option(L, "stream", [&](const char *) { request.stream = lua_toboolean(L, -1) != 0; });
+    option(L, "body_size", [&](const char *name) { request.body_size = static_cast<std::uint64_t>(check_integer(L, -1, name, 0, 9007199254740991.0)); });
+    lua_pushnumber(L, self<State>(L).runtime.request(std::move(request)));
+    return 1;
+}
+
+int http_send(lua_State *L) {
+    const Id id = check_id(L);
+    lua_pushboolean(L, self<State>(L).runtime.send_body(id, std::string(check_string(L, 2, "data"))));
+    return 1;
+}
+
+int http_finish(lua_State *L) {
+    lua_pushboolean(L, self<State>(L).runtime.end_body(check_id(L)));
+    return 1;
+}
+
+// id, on
+int http_pause(lua_State *L) {
+    lua_pushboolean(L, self<State>(L).runtime.pause(check_id(L), lua_toboolean(L, 2) != 0));
     return 1;
 }
 
@@ -487,8 +507,12 @@ void push_library(lua_State *L, State *state) {
     set_function<tcp_unsent>(L, "unsent", state);
     lua_setfield(L, -2, "tcp");
 
-    lua_createtable(L, 0, 2);
+    lua_createtable(L, 0, 6);
     set_function<http_request>(L, "request", state);
+    set_function<http_send>(L, "send", state);
+    set_function<http_finish>(L, "finish", state);
+    set_function<http_pause>(L, "pause", state);
+    set_function<tcp_unsent>(L, "unsent", state);
     set_function<tcp_abort>(L, "cancel", state);
     lua_setfield(L, -2, "http");
 

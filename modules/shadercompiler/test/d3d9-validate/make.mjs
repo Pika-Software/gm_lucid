@@ -12,7 +12,7 @@ if (!out) {
   process.exit(2);
 }
 const wasm =
-  process.env.WASM || path.join(here, "../../build/vkd3d-shader.wasm");
+  process.env.WASM || path.join(here, "../../dist/vkd3d-shader.wasm");
 
 const wasi = new WASI({ version: "preview1" });
 const inst = await WebAssembly.instantiate(

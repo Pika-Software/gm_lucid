@@ -7,7 +7,7 @@ const dir = process.argv[2] || new URL("fixtures", import.meta.url).pathname;
 const wasi = new WASI({ version: "preview1" });
 const inst = await WebAssembly.instantiate(
   await WebAssembly.compile(
-    fs.readFileSync(process.env.WASM || "build/vkd3d-shader.wasm"),
+    fs.readFileSync(process.env.WASM || "dist/vkd3d-shader.wasm"),
   ),
   { ...wasi.getImportObject(), env: { emscripten_notify_memory_growth() {} } },
 );

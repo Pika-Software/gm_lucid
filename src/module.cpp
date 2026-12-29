@@ -88,7 +88,11 @@ int poll(lua_State *L) {
         if (event->failed) lua_pushnil(L);
         push(L, event->data);
         if (event->failed) return 4;
-        lua_pushnumber(L, static_cast<double>(event->consumed));
+        if (event->messages) {
+            push(L, *event->messages);
+        } else {
+            lua_pushnumber(L, static_cast<double>(event->consumed));
+        }
         return 4;
     case Event::Type::Close:
         begin("close");
@@ -135,6 +139,12 @@ int compress_process(lua_State *L) {
 int compress_run(lua_State *L) {
     const codec::Job job = check_job(L);
     lua_pushnumber(L, self<State>(L).runtime.run(job, std::string(job.data), std::string(job.extra)));
+    return 1;
+}
+
+// request
+int shader_compile(lua_State *L) {
+    lua_pushnumber(L, self<State>(L).runtime.run_shader(std::string(check_string(L, 1, "request"))));
     return 1;
 }
 
@@ -326,6 +336,13 @@ void push_library(lua_State *L, State *state) {
     set_function<compress_process>(L, "process", state);
     set_function<compress_run>(L, "run", state);
     lua_setfield(L, -2, "compress");
+
+    // only if its library is there
+    if (shader::available()) {
+        lua_createtable(L, 0, 1);
+        set_function<shader_compile>(L, "compile", state);
+        lua_setfield(L, -2, "shader");
+    }
 
     lua_createtable(L, 0, 5);
     set_function<checksum_adler32>(L, "adler32", state);

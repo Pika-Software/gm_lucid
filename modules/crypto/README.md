@@ -4,7 +4,7 @@ A freestanding WebAssembly module with the primitives behind Dreamwork's `crypto
 
 ## Build
 
-Run `nix develop --command npm run build` for a pinned toolchain, or run `scripts/build.sh` with an unwrapped clang (wasm32 backend) and `wasm-ld` on the path. Set `CLANG` or `WASM_LD_DIR` to use binaries that are not on the path. The script clones the pinned sources into `build/` and writes `dist/crypto.wasm`.
+Run `scripts/modules.sh crypto` in the root of this repository to build and test with a pinned toolchain, or run `scripts/build.sh` with an unwrapped clang (wasm32 backend) and `wasm-ld` on the path. Set `CLANG` or `WASM_LD_DIR` to use binaries that are not on the path. The script clones the pinned sources into `build/` and writes `dist/crypto.wasm`.
 
 When `WAMRC` points at gm_wasm's patched `wamrc`, the script also writes `dist/crypto.aot` for x86_64 Linux servers. Stock `wamrc` output ignores gm_wasm deadlines and `close`, so use only gm_wasm's build (`nix build github:unknown-gd/gm_wasm#wamrc`). The dev shell sets `WAMRC` to the `wamrc` from the locked `gm_wasm` input. AOT code depends on the runtime's exact WAMR version, so run `nix flake update gm_wasm` whenever gm_wasm updates WAMR. `.aot` files are native code, so load only ones you built or got from a release you trust. See the gm_wasm README for the AOT rules.
 
@@ -84,7 +84,7 @@ scrypt's Salsa20/8, BlockMix, and ROMix are in `src/dw_scrypt.c`. `src/dw_libc.c
 
 ## Tests
 
-`nix develop --command npm test` builds the module, fetches the Wycheproof vectors into `build/wycheproof`, and runs the following tests:
+`npm test` in the shell of `nix develop .#wasm` builds the module, fetches the Wycheproof vectors into `build/wycheproof`, and runs the following tests:
 
 - `test/abi.test.mjs`: no imports, every export present, arena wiping, and a `wasm-tools validate` gate limited to the Chromium 86 feature set (skipped when `wasm-tools` is missing).
 - `test/kat.js`: the Argon2 reference known-answer tests below 1 GiB.

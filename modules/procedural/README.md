@@ -4,29 +4,13 @@ A standalone WebAssembly worklet for Dreamwork's seeded noise grids and 2D scatt
 
 ## Build and test
 
-With Nix flakes enabled, build and test the module in one command.
+In the root of this repository:
 
 ```sh
-nix build
-# Output is result/procedural.wasm
+scripts/modules.sh procedural   # dist/procedural.wasm
 ```
 
-For local development, the flake provides Rust 1.88.0, rustfmt, the `wasm32v1-none` target and Node.js 22. Node only runs the Wasm smoke tests.
-
-```sh
-nix develop
-cargo fmt --check
-scripts/build.sh
-node test/smoke.mjs
-```
-
-Without Nix, install Node.js 22 and use rustup.
-
-```sh
-rustup toolchain install 1.88.0 --profile minimal --target wasm32v1-none
-RUSTUP_TOOLCHAIN=1.88.0 scripts/build.sh
-node test/smoke.mjs
-```
+`nix develop .#wasm` is a shell with the toolchain, there `scripts/build.sh` and `node test/smoke.mjs` work on their own. Without Nix use rustup with the target `wasm32v1-none` and Node.js.
 
 The build script copies Cargo's release artifact to `dist/procedural.wasm`.
 

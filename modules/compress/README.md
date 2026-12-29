@@ -1,6 +1,6 @@
 # Dreamwork compression worklet
 
-Run `scripts/build.sh` with rustup on the path, or `nix develop` for a pinned toolchain. The pinned nightly rebuilds the standard library with the WebAssembly features supported by Garry’s Mod’s Chromium 86. The result is `dist/compress.wasm`.
+Run `scripts/build.sh` in the shell of `nix develop .#wasm` ( the root of this repository ), or build and test with `scripts/modules.sh compress` there. The pinned nightly rebuilds the standard library with the WebAssembly features supported by Garry’s Mod’s Chromium 86. The result is `dist/compress.wasm`.
 
 When `WAMRC` points at gm_wasm's patched `wamrc`, the script also writes `dist/compress.aot` for x86_64 Linux servers. The dev shell sets it. Stock `wamrc` output ignores gm_wasm deadlines and `close`, so use only gm_wasm's build (`nix build github:unknown-gd/gm_wasm#wamrc`). AOT code depends on the runtime's exact WAMR version, so run `nix flake update gm_wasm` whenever gm_wasm updates WAMR. Copy it to `garrysmod/data/dreamwork/worklets/compress.aot` on the server, Dreamwork never downloads it: `.aot` files are native code, so load only ones you built or got from a release you trust.
 
@@ -16,4 +16,4 @@ LZW streams without an end code cannot be told apart from their trailing padding
 
 ## Tests
 
-`nix develop --command npm test` builds the module and runs `test/compress.test.mjs`: round trips for every operation, interoperability with Node’s zlib, error paths, and a `wasm-tools validate` gate limited to the Chromium 86 feature set (skipped when `wasm-tools` is missing). CI runs the same command and publishes `compress.wasm` and `compress.aot` (x86_64) with `SHA256SUMS`.
+`npm test` in that shell builds the module and runs `test/compress.test.mjs`: round trips for every operation, interoperability with Node’s zlib, error paths, and a `wasm-tools validate` gate limited to the Chromium 86 feature set (skipped when `wasm-tools` is missing). CI runs the same command and publishes `compress.wasm` and `compress.aot` (x86_64) with `SHA256SUMS`.

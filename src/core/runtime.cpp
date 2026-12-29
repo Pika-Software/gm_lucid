@@ -369,29 +369,44 @@ Id Runtime::request(HttpRequest request) {
 }
 #endif
 
-Id Runtime::run(codec::Job job, std::string data, std::string extra) {
+Id Runtime::start(std::function<void(Event &event, const Workers::Stop &stop)> body) {
     if (workers_ == nullptr) workers_ = std::make_unique<Workers>();
     const Id id = next_id_++;
+    workers_->run([this, id, body = std::move(body)](const Workers::Stop &stop) {
+        Event event{Event::Type::Result};
+        event.id = id;
+        body(event, stop);
+        emit(std::move(event));
+    });
+    known_.emplace(id, Known{});
+    return id;
+}
+
+Id Runtime::run(codec::Job job, std::string data, std::string extra) {
     // std::function wants to copy, the strings are too large for that
     struct Input {
         codec::Job job;
         std::string data, extra;
     };
     auto input = std::make_shared<Input>(Input{job, std::move(data), std::move(extra)});
-    workers_->run([this, id, input = std::move(input)](const Workers::Stop &stop) {
+    return start([input = std::move(input)](Event &event, const Workers::Stop &stop) {
         input->job.data = input->data;
         input->job.extra = input->extra;
         input->job.stop = &stop;
         codec::Result result = codec::process(input->job);
-        Event event{Event::Type::Result};
-        event.id = id;
         event.failed = !result.error.empty();
         event.data = std::move(event.failed ? result.error : result.output);
         event.consumed = result.consumed;
-        emit(std::move(event));
     });
-    known_.emplace(id, Known{});
-    return id;
+}
+
+Id Runtime::run_shader(std::string request) {
+    return start([request = std::make_shared<std::string>(std::move(request))](Event &event, const Workers::Stop &stop) {
+        shader::Result result = shader::compile(*request, stop);
+        event.failed = result.failed;
+        event.data = std::move(result.failed ? result.messages : result.output);
+        if (!result.failed) event.messages = std::move(result.messages);
+    });
 }
 
 const Runtime::Known *Runtime::usable(Id id) const {

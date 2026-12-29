@@ -1,6 +1,6 @@
 /*
 
-Thin C API over vkd3d-shader for wasm hosts.
+Thin C API over vkd3d-shader: the exports of the WebAssembly module.
 
 LGPL-2.1-or-later like vkd3d, see LICENSE.
 
@@ -502,9 +502,6 @@ int vkw_compile(const char *src, size_t len, const char *profile,
   char *dcopy = NULL, *p, *nl;
   int n = 0, ret;
 
-  /* vkd3d's FIXME/WARN logging goes to stderr through WASI fd_write, which
-   * hangs some hosts */
-  setenv("VKD3D_SHADER_DEBUG", "none", 1);
   reset_output();
 
   if (defs && *defs) {

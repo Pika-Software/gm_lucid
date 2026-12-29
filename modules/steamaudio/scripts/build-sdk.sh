@@ -10,7 +10,7 @@ EXCEPTION_FLAGS="${EXCEPTION_FLAGS:--fwasm-exceptions}"
 
 if ! command -v emcc >/dev/null || ! command -v emcmake >/dev/null; then
   echo "error: emcc/emcmake not on PATH. Enter the nix flake shell first:" >&2
-  echo "  nix develop" >&2
+  echo "  nix develop .#steamaudio" >&2
   exit 1
 fi
 

@@ -28,7 +28,7 @@ apply_patch() {
 }
 
 if [[ ! -f "$VENDOR/core/CMakeLists.txt" ]]; then
-  echo "error: $VENDOR is missing (run: nix develop)" >&2
+  echo "error: $VENDOR is missing (run: scripts/setup.sh)" >&2
   exit 1
 fi
 

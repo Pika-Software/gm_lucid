@@ -1,6 +1,7 @@
 #pragma once
 
 #include "codec.hpp"
+#include "shader.hpp"
 #include "threads.hpp"
 
 #include <uv.h>
@@ -44,7 +45,8 @@ struct Event {
     std::string url{};           // Response: after redirects
     std::string address{};       // Response: IP that answered
     bool failed = false;         // Result
-    std::size_t consumed = 0;    // Result
+    std::size_t consumed = 0;    // Result of codec
+    std::optional<std::string> messages{};  // Result of a shader that compiled
 };
 
 // One HTTP exchange. Answers: Response, any number of Data, Close ( without error: the body is complete ).
@@ -111,6 +113,7 @@ public:
     // Runs the job on another thread, answered by one Result event. The views of `job` are not used, but the strings.
     // Throws std::system_error if there is no thread.
     Id run(codec::Job job, std::string data, std::string extra);
+    Id run_shader(std::string request);
 
     std::optional<Event> poll();
 
@@ -126,6 +129,8 @@ private:
     using Task = std::function<void()>;
 
     const Known *usable(Id id) const;
+    // `body` fills the Result event.
+    Id start(std::function<void(Event &event, const Workers::Stop &stop)> body);
     void post(Task task);
     void emit(Event event);
     void run_tasks();

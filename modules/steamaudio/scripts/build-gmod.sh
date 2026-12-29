@@ -50,7 +50,7 @@ case "$VARIANT" in
 esac
 
 if ! command -v emcc >/dev/null || ! command -v emcmake >/dev/null; then
-  echo "error: emcc/emcmake not on PATH. Run: nix develop" >&2
+  echo "error: emcc/emcmake not on PATH. Run: nix develop .#steamaudio" >&2
   exit 1
 fi
 

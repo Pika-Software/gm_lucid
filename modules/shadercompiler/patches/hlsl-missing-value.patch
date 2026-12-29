@@ -1,0 +1,36 @@
+Operators with an operand of the wrong type, e.g. `if ( c.x > a_sampler )`, gave no block or a block without a value.
+Everything that uses an expression reads both without a check.
+
+--- a/libs/vkd3d-shader/hlsl.y
++++ b/libs/vkd3d-shader/hlsl.y
+@@ -146,10 +146,15 @@
+     hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INVALID_SYNTAX, "%s", s);
+ }
+ 
+-static struct hlsl_ir_node *node_from_block(struct hlsl_block *block)
++static struct hlsl_ir_node *value_or_error(struct hlsl_ctx *ctx, struct hlsl_block *block)
+ {
+-    return block->value;
++    if (block->value)
++        return block->value;
++    if (!ctx->result)
++        ctx->result = VKD3D_ERROR_INVALID_SHADER;
++    return ctx->error_instr;
+ }
++#define node_from_block(block) value_or_error(ctx, block)
+ 
+ static struct hlsl_block *make_empty_block(struct hlsl_ctx *ctx)
+ {
+@@ -1998,7 +2003,11 @@
+     }
+ 
+     if (add_binary_expr(ctx, block1, op, arg1, arg2, loc) == NULL)
+-        return NULL;
++    {
++        if (!ctx->result)
++            ctx->result = VKD3D_ERROR_INVALID_SHADER;
++        block1->value = ctx->error_instr;
++    }
+ 
+     return block1;
+ }

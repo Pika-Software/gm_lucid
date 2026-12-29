@@ -1,10 +1,13 @@
-dw-shadercompiler-wasm builds the vkd3d-shader library ( https://gitlab.winehq.org/wine/vkd3d ), (C) the vkd3d project authors,
-licensed under the GNU LGPL 2.1 or later ( see LICENSE ). The produced .wasm contains vkd3d-shader, so distributing it
+modules/shadercompiler builds the vkd3d-shader library ( https://gitlab.winehq.org/wine/vkd3d ), (C) the vkd3d project authors,
+licensed under the GNU LGPL 2.1 or later ( see LICENSE ). The produced .wasm and lucid_shader_<platform>.dll contain vkd3d-shader, so distributing them
 carries the LGPL obligations: ship this notice and LICENSE, offer the corresponding source ( this repository plus the
-vkd3d version named in the build log, patches: none ), and keep the module replaceable ( it is a standalone file that
+vkd3d release named in CMakeLists.txt, changed by patches/ ), and keep the modules replaceable ( they are standalone files that
 hosts load at runtime ).
 
-The build also uses, but does not redistribute sources of: Khronos SPIR-V headers and grammar ( MIT-style ), Vulkan
-headers ( Apache-2.0 / MIT ), wine's widl ( LGPL ) and emscripten / LLVM ( MIT / Apache-2.0 with LLVM exception ).
+lucid_shader_<platform>.dll is made by wasm2c of wabt ( https://github.com/WebAssembly/wabt ) and contains its runtime headers,
+Apache-2.0, see native/LICENSE-wabt.
 
-src/vkw.c and the build scripts are licensed under the same LGPL 2.1 or later.
+The build also uses, but does not redistribute sources of: flex, bison ( with its exception for generated parsers ) and
+emscripten / LLVM ( MIT / Apache-2.0 with LLVM exception ).
+
+src/, native/ and the build scripts are licensed under the same LGPL 2.1 or later.

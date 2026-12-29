@@ -5,7 +5,8 @@ The native module of [Dreamwork](https://github.com/Pika-Software/dreamwork) for
 | file | realm | contents |
 | --- | --- | --- |
 | `gmsv_lucid_<platform>.dll` | server, menu | everything |
-| `gmcl_lucid_<platform>.dll` | client | compression and checksums, no raw sockets, no HTTP |
+| `gmcl_lucid_<platform>.dll` | client | compression, checksums and shaders, no raw sockets, no HTTP |
+| `lucid_shader_<platform>.dll` | all, optional | the shader compiler, without it `lucid.shader` is missing |
 
 `<platform>` is `linux64`, `win64` or `osx64`. The files go into `garrysmod/lua/bin`.
 
@@ -22,12 +23,29 @@ Any server a player joins can run Lua on their client, so the client build is co
 - Compression is zlib-ng ( DEFLATE ), lz4, liblzma and an own LZW, one-shot: `lucid.compress.process` right now or `lucid.compress.run` on up to 4 threads. Decoded output is limited, sizes in headers are never trusted for memory.
 - Checksums: Adler-32, Fletcher, any CRC of 8, 16 or 32 bits and XXH3.
 
+- Shaders: `lucid.shader.compile` turns HLSL into Direct3D 9 bytecode with vkd3d-shader, on the same threads as compression. The compiler is a library of its own because it is LGPL. It runs in a sandbox: its machine code is made of the WebAssembly module, so a broken shader can only damage the memory of its own job, see `modules/shadercompiler/README.md`. A job ends after 10 s or with 1 GiB of memory.
+
 - HTTP is libcurl on the same loop, DNS for it c-ares. TLS is Schannel on Windows and mbedTLS elsewhere, always with a check of the certificate.
 - A request sends only the headers it was given and `Accept-Encoding: gzip, deflate`. Such bodies come decoded, `max_size` counts the decoded bytes. With an own `Accept-Encoding` or `Range` the body comes as sent.
 - A request can choose the address to connect to, the DNS servers and the proxy. `public_only` refuses private addresses after DNS and redirects.
 - Requests with own DNS servers or `public_only` share neither connections nor DNS answers with others.
 
 Dreamwork wraps this in `dreamwork.engine.tcp`, `std.http.client`, `std.compress` and `std.checksum`, use those instead of the global `lucid`.
+
+## WebAssembly modules
+
+Most players have no binary modules, so Dreamwork runs the same work as WebAssembly for them ( worklets ). These live here too:
+
+| folder | file | contents |
+| --- | --- | --- |
+| `modules/compress` | `compress.wasm`, `.aot` | DEFLATE, LZ4, LZMA, LZW |
+| `modules/crypto` | `crypto.wasm`, `.aot` | Argon2, scrypt, AES, X25519, Ed25519, RSA |
+| `modules/procedural` | `procedural.wasm` | noise and scatter |
+| `modules/shadercompiler` | `vkd3d-shader.wasm` | HLSL compiler, `lucid_shader` is made of it |
+| `modules/steamaudio` | `steam_audio_gmod.wasm`, `steam_audio_native.wasm` | Steam Audio |
+| `modules/vtf` | `texconv.wasm` | VTF, PNG, JPEG, GIF, WebP |
+
+They stay separate files: a client loads only what it needs, and a crash in one does not touch the others. `scripts/modules.sh [name...]` builds and tests them at the same time into `dist/` ( needs Nix ). The `.aot` files are for [gm_wasm](https://github.com/unknown-gd/gm_wasm) on x86_64 servers.
 
 ## Building
 
@@ -37,6 +55,8 @@ cmake --preset linux64
 cmake --build --preset linux64
 ctest --test-dir build/linux64
 ```
+
+`lucid_shader` is only built after `scripts/modules.sh shadercompiler`, which makes the C code for it. It needs GCC or clang. For Windows it is built with MinGW, also next to a module from MSVC.
 
 Presets: `linux64`, `win64` (MSVC), `osx64`, `mingw64` (Windows code from Linux, in `nix develop .#windows`), `asan`, `tsan`, `bench` (adds `lucid.bench`, not for releases).
 
@@ -52,3 +72,5 @@ Builds with a Nix compiler need `patchelf --remove-rpath` before they are used o
 ## License
 
 MIT, see `LICENSE`. Contains [libuv](https://github.com/libuv/libuv) (MIT), [curl](https://github.com/curl/curl) (curl license), [c-ares](https://github.com/c-ares/c-ares) (MIT), [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) (Apache-2.0, not on Windows), [zlib-ng](https://github.com/zlib-ng/zlib-ng) (zlib license), [lz4](https://github.com/lz4/lz4) (BSD-2-Clause), [liblzma](https://github.com/tukaani-project/xz) (0BSD) and [xxHash](https://github.com/Cyan4973/xxHash) (BSD-2-Clause).
+
+`modules/shadercompiler` and `lucid_shader_<platform>.dll` are LGPL-2.1-or-later, like [vkd3d](https://gitlab.winehq.org/wine/vkd3d) that they contain. The library also has the runtime headers of [wabt](https://github.com/WebAssembly/wabt) (Apache-2.0). Every other module has its license in its folder.

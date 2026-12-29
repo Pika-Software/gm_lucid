@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 
 if ! command -v emcmake >/dev/null; then
-  echo "error: emcmake not on PATH. Run: nix develop" >&2
+  echo "error: emcmake not on PATH. Run: nix develop .#steamaudio" >&2
   exit 1
 fi
 

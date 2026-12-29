@@ -1,50 +1,20 @@
 #!/usr/bin/env bash
-
-#
-# Builds vkd3d-shader (HLSL -> D3D9 SM1-3 bytecode) to a standalone wasm module,
-# MVP features only (Chrome 86 safe).
-#
-# Not meant to be run directly: `nix build` / `nix develop` ( flake.nix ) provide the toolchain and these variables:
-#   SRC ( vkd3d source tree ), WIDL, VULKAN ( vulkan headers ), SPIRV ( spirv headers ), JSONPM ( directory of JSON.pm )
-#
-# Usage: scripts/build.sh [out.wasm]      ( default: build/vkd3d-shader.wasm )
-#
-
+# Builds dist/vkd3d-shader.wasm, and dist/c for the native library in native/.
+# Needs emscripten, cmake, ninja, flex, bison and wabt ( `nix develop .#wasm` ).
 set -euo pipefail
+cd "$(dirname "$0")/.."
+export EM_CACHE="${EM_CACHE:-$PWD/build/emcache}"
+mkdir -p dist
+emcmake cmake -S . -B build/wasm -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/wasm
+cp build/wasm/vkd3d-shader.wasm dist/
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
-OUT=${1:-$ROOT/build/vkd3d-shader.wasm}
-WORK=$ROOT/build/work
-mkdir -p "$WORK" "$(dirname "$OUT")"
-
-export EM_CACHE=$WORK/emcache
-T=$WORK/vkd3d
-rm -rf "$T" && cp -r "$SRC" "$T" && chmod -R u+w "$T"
-G=$WORK/gen && rm -rf "$G" && mkdir -p "$G/vulkan"
-cd "$T"
-
-# generated sources: lexers/parsers, headers from the IDLs, SPIR-V grammar tables
-S=libs/vkd3d-shader
-flex -o "$G/preproc.yy.c" $S/preproc.l
-bison -d -o "$G/preproc.tab.c" $S/preproc.y
-flex -o "$G/hlsl.yy.c" $S/hlsl.l
-bison -d -o "$G/hlsl.tab.c" $S/hlsl.y
-for f in d3d10_1shader d3d10shader d3d11shader d3d12shader d3d12 d3dcommon d3dx9shader dxgibase dxgi dxgi1_2 dxgi1_3 dxgi1_4 dxgiformat dxgitype unknown d3d12sdklayers; do
-    "$WIDL" -I include -h -o include/vkd3d_$f.h include/vkd3d_$f.idl 2>/dev/null || true
-done
-test -s include/vkd3d_d3dx9shader.h && test -s include/vkd3d_d3d12.h
-PERL5LIB=$JSONPM perl $S/make_spirv include/private/spirv.core.grammar.json > include/private/spirv_grammar.h
-echo '#define VKD3D_VCS_ID ""' > include/private/vkd3d_version.h
-cp "$SPIRV/spirv.h" "$SPIRV/GLSL.std.450.h" "$G/vulkan/"
-cp "$ROOT/src/config.h" "$G/config.h"
-
-SRCS="$S/checksum.c $S/d3d_asm.c $S/d3dbc.c $S/dxbc.c $S/dxil.c $S/fx.c $S/glsl.c $S/hlsl.c $S/hlsl_codegen.c $S/hlsl_constant_ops.c $S/ir.c $S/msl.c $S/spirv.c $S/tpf.c $S/vkd3d_shader_main.c
-  libs/vkd3d-common/blob.c libs/vkd3d-common/debug.c libs/vkd3d-common/error.c libs/vkd3d-common/memory.c libs/vkd3d-common/string.c
-  $G/preproc.yy.c $G/preproc.tab.c $G/hlsl.yy.c $G/hlsl.tab.c $ROOT/src/vkw.c"
-# -mcpu=mvp: no SIMD / reference types / EH, GMod's Chromium is 86. Output is unminified exports + WASI imports.
-emcc -O2 -mcpu=mvp -msign-ext -mnontrapping-fptoint -mbulk-memory -mmutable-globals -w \
-    -I"$G" -I"$VULKAN" -Iinclude -Iinclude/private -I$S -I. \
-    -DLIBVKD3D_SHADER_SOURCE -DVKD3D_DEBUG_ENV=VKD3D_SHADER_DEBUG -D_GNU_SOURCE \
-    $SRCS -o "$OUT" --no-entry -sSTANDALONE_WASM -sALLOW_MEMORY_GROWTH -sINITIAL_MEMORY=33554432 -sSTACK_SIZE=1048576 -sMIN_CHROME_VERSION=86 \
-    -sEXPORTED_FUNCTIONS=_vkw_alloc,_vkw_free,_vkw_clear_files,_vkw_set_file,_vkw_compile,_vkw_job,_vkw_set_raw,_vkw_out,_vkw_out_size,_vkw_msgs,_vkw_msgs_size
-ls -l "$OUT"
+rm -rf build/c && mkdir -p build/c
+( cd build/c && wasm2c ../wasm/vkd3d-shader.wasm --module-name=hlslc --num-outputs=16 -o hlslc.c )
+# every function starts with our check of the stack and the time
+grep -q '^#define FUNC_PROLOGUE$' build/c/hlslc-impl.h
+sed -i 's/^#define FUNC_PROLOGUE$/#include "sandbox.h"\n#define FUNC_PROLOGUE sandbox_enter();/' build/c/hlslc-impl.h
+include=$(dirname "$(dirname "$(command -v wasm2c)")")/include
+cp "$include"/wasm-rt*.h build/c/
+rm -rf dist/c && mv build/c dist/c
+ls -l dist/vkd3d-shader.wasm

@@ -6,19 +6,19 @@ Valve added experimental Emscripten support in 4.6.0 but does not ship prebuilt 
 
 ## Prerequisites
 
-- [Nix](https://nixos.org/) with flakes — `nix develop` provides Emscripten, **CMake 3.31** (not 4.x), Python, Node (x86_64/aarch64 Linux, Apple Silicon macOS)
+- [Nix](https://nixos.org/) with flakes — `nix develop .#steamaudio` in the root of this repository provides Emscripten, **CMake 3.31** (not 4.x), Python, Node (x86_64 Linux)
 - Or: `emcc` / `emcmake`, **CMake 3.17–3.31** (CMake 4 rejects Steam Audio's older dep `cmake_minimum_required`), Python 3, GNU patch, Make, Git
 
-Steam Audio is a flake input (`github:ValveSoftware/steam-audio/v4.8.1`), locked to an exact commit in `flake.lock`. `nix develop` copies it into `vendor/steam-audio` if missing and applies `patches/` via `scripts/apply-patches.sh`. An existing `vendor/steam-audio` that doesn't match the lock is left alone with a warning — delete it yourself to refresh.
-
-> Nix only sees git-tracked files: `git add flake.nix flake.lock` (at least) before the first `nix develop`.
+Steam Audio is a flake input (`github:ValveSoftware/steam-audio/v4.8.1`), locked to an exact commit in `flake.lock`. `scripts/setup.sh` copies it into `vendor/steam-audio` if missing and applies `patches/`. An existing `vendor/steam-audio` that doesn't match the lock is an error — delete it yourself to refresh.
 
 Without Nix, clone the source yourself: `git clone --depth 1 --branch v4.8.1 https://github.com/ValveSoftware/steam-audio.git vendor/steam-audio` (the build scripts apply the patches).
 
 ## Build
 
+`scripts/modules.sh steamaudio` in the root builds and tests everything. By hand, in the shell:
+
 ```bash
-nix develop
+scripts/setup.sh
 ./scripts/build-all.sh   # SDK + Embind module
 node test/smoke.mjs      # end-to-end check of the built module
 ```
@@ -167,17 +167,17 @@ const renderer = createSteamAudioWorld(Module, {
 
 Explore 21 rooms across three elevations (0, 3 and 6 m) on a 120 × 120 m floor plan. Blue bands mark ramps and white chevrons point uphill. Walking and jumping follow smooth slopes. Steam Audio approximates each ramp with 16 steps. The white arrow shows your position and facing direction. Colored dots mark speakers. Listen to the Grand hall speaker move between the columns. Walk straight ahead to hear South court through the doorway, then climb the ramps to Terminal. Compare the sound behind a baffle with the direct sound in the center aisle.
 
-From the repository root, run the following command and open [the demo](http://127.0.0.1:4173/demo/).
+From this folder, run the following command and open [the demo](http://127.0.0.1:4173/demo/).
 
 ```bash
-nix run .#demo
+python3 scripts/demo.py
 ```
 
-The launcher builds missing browser artifacts, then serves the working tree on loopback. Press Ctrl+C to stop. Set `PORT=8080` on both the launcher and browser test to use another port. Without Nix, build first and run `python3 scripts/demo.py`.
+The launcher serves this folder on loopback, build first. Press Ctrl+C to stop. Set `PORT=8080` on both the launcher and browser test to use another port.
 
 Click to start audio and capture the mouse. Use WASD to walk, left Shift to run, Space to jump and Esc to release the mouse. Press P to toggle sound lines. They show the direct bearing to each active speaker, dashed when Steam Audio reports less than 95% visibility. The map also shows speakers behind you. Press R to toggle the amber reflection overlay. It estimates up to three single bounces from the current room’s speaker by mirroring the source across flat surfaces and checking both legs for obstructions. Dots mark the bounce points. The overlay skips ramp faces and ranks paths by distance, mid-band absorption and scattering. The delay shown is the extra travel time compared with the direct path, assuming 343 m/s. These paths are illustrative and do not drive the audio. The three RT60 values come from Steam Audio’s listener simulation and show estimated decay times in seconds before mixer limits. AudioWorklet requires HTTPS or localhost. Three.js loads from jsDelivr.
 
-The launcher scans `~/Music` recursively at startup. Choose another directory with `MUSIC_DIR="/path/to/music" nix run .#demo`. Restart the server to rescan. It skips hidden entries and nested symlinks and recognizes MP3, FLAC, Ogg, Opus, WAV and M4A. The loopback server serves tracks directly from disk using temporary URLs. No music is copied into the repository.
+The launcher scans `~/Music` recursively at startup. Choose another directory with `MUSIC_DIR="/path/to/music" python3 scripts/demo.py`. Restart the server to rescan. It skips hidden entries and nested symlinks and recognizes MP3, FLAC, Ogg, Opus, WAV and M4A. The loopback server serves tracks directly from disk using temporary URLs. No music is copied into the repository.
 
 Reload the page to shuffle the 21 room assignments. Each file is used once before a smaller pool repeats. The HUD lists the room and filename for each audible speaker. Full tracks stream on demand, loop and pause when out of earshot. The browser downmixes each speaker to mono before Steam Audio spatializes it. Only the piano, organ and metronome test samples ship with the demo. They play when the folder is empty, the pool is unavailable or a track cannot be decoded.
 

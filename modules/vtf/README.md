@@ -1,4 +1,4 @@
-# dw-vtf-wasm
+# vtf
 
 Texture converter for Garry's Mod: **VTF, PNG, JPEG, GIF and WebP** to each other, animated GIF / WebP / VTF frames included,
 with its own BC1 (DXT1) / BC3 (DXT5) encoder. Built as `texconv.wasm` for GMod's CEF (Chromium 86 feature set) and used by
@@ -47,13 +47,12 @@ Headers claiming more than 16384 px per side or 512 MiB of frames are rejected b
 ## Build and test
 
 ```sh
-nix develop
+../../scripts/modules.sh vtf   # build and test
+# or in the shell of `nix develop .#wasm` ( root of this repository ):
 npm test                 # builds dist/texconv.wasm, then the Node tests (ABI through the glue, Chromium 86 feature gate)
 tests/fixtures/make.sh   # regenerates fixtures (ImageMagick + make_vtf.py, written from the VTF spec)
 ```
 
 Live tests of `std.Image` in a running game live in DreamWork: `tests/image/run.py menu --wasm dist/texconv.wasm --gmod <garrysmod dir>`.
 
-CI (`.github/workflows/build.yml`) runs the same `nix develop --command npm test`; every push to `main` publishes
-`texconv.wasm` + `SHA256SUMS` as a GitHub release tagged with the short commit SHA, which the worklet downloads from
-`releases/latest/download/texconv.wasm`.
+Releases of lucid contain `texconv.wasm`.

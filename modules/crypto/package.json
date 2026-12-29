@@ -1,0 +1,9 @@
+{
+  "name": "dw-crypto-wasm",
+  "private": true,
+  "scripts": {
+    "build": "scripts/build.sh",
+    "fetch-vectors": "scripts/fetch-wycheproof.sh",
+    "test": "scripts/build.sh && scripts/fetch-wycheproof.sh && node --test \"test/*.js\" \"test/*.test.mjs\""
+  }
+}

@@ -510,12 +510,19 @@ int hardware(lua_State *L) {
     return 1;
 }
 
+// What `debug.getregistry` was before the game replaced it with an empty table.
+int registry(lua_State *L) {
+    lua_pushvalue(L, kRegistry);
+    return 1;
+}
+
 void push_library(lua_State *L, State *state) {
-    lua_createtable(L, 0, 10);
+    lua_createtable(L, 0, 11);
     lua_pushnumber(L, kVersion);
     lua_setfield(L, -2, "version");
     set_function<poll>(L, "poll", state);
     set_function<hardware>(L, "hardware", state);
+    set_function<registry>(L, "registry", state);
     // whether the limits of a client apply
     lua_pushboolean(L, state->runtime.limits().memory != Limits{}.memory);
     lua_setfield(L, -2, "limited");

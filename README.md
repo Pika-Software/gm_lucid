@@ -84,7 +84,7 @@ Launch options of the game, read from the command line of the process:
 - `-nolucid` turns the module off everywhere, `lucid` stays `nil`
 - `-lucid_dev` takes the limits of the client away, for developers. `lucid.limited` tells whether they apply.
 
-The module for servers and the menu refuses to start in a client. `lucid.hardware()` tells the models of processor and graphics cards, the instructions, threads and the size of the memory, nothing that identifies a computer.
+The module for servers and the menu refuses to start in a client. `lucid.registry()` returns the registry of Lua, in every realm. `lucid.hardware()` tells the models of processor and graphics cards, the instructions, threads and the size of the memory, nothing that identifies a computer.
 
 All builds have stack protection, read-only tables of functions ( RELRO ) or Control Flow Guard. The decoders are fuzzed: `cmake --preset fuzz && cmake --build --preset fuzz && build/fuzz/codec_fuzz -max_total_time=60 -max_len=4096`.
 

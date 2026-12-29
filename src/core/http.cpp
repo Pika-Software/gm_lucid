@@ -105,6 +105,9 @@ std::string check(const HttpRequest &request) {
             if (same_name(header.first, "Content-Length") || same_name(header.first, "Transfer-Encoding")) return "the header " + header.first + " can't be set";
         }
     }
+    if (request.restricted && !request.dns.empty()) return "clients can't choose DNS servers";
+    if (request.restricted && !request.proxy.empty()) return "clients can't use a proxy";
+    if (request.restricted && !request.connect.empty()) return "clients can't choose the address to connect to";
     if (request.public_only && !request.proxy.empty()) return "a proxy can't be limited to public addresses";
     return {};
 }
@@ -131,6 +134,41 @@ bool is_public(const sockaddr *address) {
         return is_public6(ip);
     }
     return false;
+}
+
+bool is_local_port(int port) { return port == 27005 || (port >= 27015 && port <= 27030) || (port >= 27080 && port <= 27099); }
+
+bool is_allowed(const sockaddr *address, const std::vector<Interface> &own) {
+    if (address->sa_family == AF_INET) {
+        const auto *in4 = reinterpret_cast<const sockaddr_in *>(address);
+        const std::uint32_t ip = ntohl(in4->sin_addr.s_addr);
+        bool here = ip >> 24 == 127;
+        for (const Interface &one : own) {
+            here = here || (is_public4(ip) && one.address.ss_family == AF_INET &&
+                            reinterpret_cast<const sockaddr_in *>(&one.address)->sin_addr.s_addr == in4->sin_addr.s_addr);
+        }
+        return here ? is_local_port(ntohs(in4->sin_port)) : is_public4(ip);
+    }
+    if (address->sa_family != AF_INET6) return false;
+    static constexpr std::uint8_t kLoopback[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    const auto *in6 = reinterpret_cast<const sockaddr_in6 *>(address);
+    std::uint8_t ip[16];
+    std::memcpy(ip, &in6->sin6_addr, sizeof(ip));
+    if (std::memcmp(ip, kLoopback, sizeof(ip)) == 0) return is_local_port(ntohs(in6->sin6_port));
+    if (!is_public6(ip)) return false;
+    bool neighbor = false;
+    for (const Interface &one : own) {
+        if (one.address.ss_family != AF_INET6) continue;
+        std::uint8_t mine[16], mask[16];
+        std::memcpy(mine, &reinterpret_cast<const sockaddr_in6 *>(&one.address)->sin6_addr, sizeof(mine));
+        std::memcpy(mask, &reinterpret_cast<const sockaddr_in6 *>(&one.mask)->sin6_addr, sizeof(mask));
+        if (std::memcmp(ip, mine, sizeof(ip)) == 0) return is_local_port(ntohs(in6->sin6_port));
+        // a tunnel can have a mask that covers the internet, a home network has at least 48 bits
+        bool same = mask[0] == 0xFF && mask[5] == 0xFF;
+        for (int i = 0; i < 16; ++i) same = same && ((ip[i] ^ mine[i]) & mask[i]) == 0;
+        neighbor = neighbor || same;
+    }
+    return !neighbor;
 }
 
 // Connections and DNS answers are shared inside of a pool. Requests with own DNS servers or limited to public addresses
@@ -452,6 +490,10 @@ struct Http::Transfer {
             transfer->blocked = true;
             return CURL_SOCKET_BAD;
         }
+        if (transfer->request.restricted && !is_allowed(&address->addr, transfer->http->interfaces())) {
+            transfer->blocked = true;
+            return CURL_SOCKET_BAD;
+        }
 #if defined(SOCK_CLOEXEC)
         return socket(address->family, address->socktype | SOCK_CLOEXEC, address->protocol);
 #else
@@ -490,6 +532,26 @@ Http::~Http() {
     pools_.clear();
     std::lock_guard<std::mutex> lock(global_mutex);
     if (--global_users == 0) curl_global_cleanup();
+}
+
+// Asked again after a while: networks come and go.
+const std::vector<Interface> &Http::interfaces() {
+    const std::uint64_t now = uv_now(loop_);
+    if (now < interfaces_until_) return interfaces_;
+    uv_interface_address_t *list = nullptr;
+    int count = 0;
+    if (uv_interface_addresses(&list, &count) != 0) return interfaces_;
+    interfaces_.clear();
+    for (int i = 0; i < count; ++i) {
+        Interface one{};
+        const bool is6 = list[i].address.address4.sin_family == AF_INET6;
+        std::memcpy(&one.address, &list[i].address, is6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in));
+        std::memcpy(&one.mask, &list[i].netmask, is6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in));
+        interfaces_.push_back(one);
+    }
+    uv_free_interface_addresses(list, count);
+    interfaces_until_ = now + 5000;
+    return interfaces_;
 }
 
 Http::Pool *Http::pool_for(const HttpRequest &request) {
@@ -541,6 +603,11 @@ void Http::start(Id id, HttpRequest request, std::shared_ptr<Link> link) {
     }
     if (std::string error = error_.empty() ? check(wanted) : error_; !error.empty()) {
         finish(transfer, std::move(error));
+        return;
+    }
+
+    if (wanted.restricted && transfers_.size() > kMaxRestricted) {
+        finish(transfer, "too many requests at once");
         return;
     }
 
@@ -744,8 +811,10 @@ void Http::collect(Pool *pool) {
         std::string error;
         if (code != CURLE_OK) {
             if (transfer->too_large) error = "the response is larger than " + std::to_string(transfer->request.max_size) + " bytes";
-            else if (transfer->blocked && code == CURLE_COULDNT_CONNECT) error = "the address is not public";
-            else error = transfer->error[0] != '\0' ? transfer->error : curl_easy_strerror(code);
+            else if (transfer->blocked && code == CURLE_COULDNT_CONNECT) {
+                error = "the address is not public";
+                if (transfer->request.restricted && !transfer->request.public_only) error += ", on this computer clients reach only the ports 27005, 27015-27030 and 27080-27099";
+            } else error = transfer->error[0] != '\0' ? transfer->error : curl_easy_strerror(code);
         } else if (!transfer->responded && transfer->ws == nullptr) {
             emit_response(transfer);
         }

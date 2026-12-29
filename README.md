@@ -5,12 +5,12 @@ The native module of [Dreamwork](https://github.com/Pika-Software/dreamwork) for
 | file | realm | contents |
 | --- | --- | --- |
 | `gmsv_lucid_<platform>.dll` | server, menu | everything |
-| `gmcl_lucid_<platform>.dll` | client | compression, checksums and shaders, no raw sockets, no HTTP, no WebSockets, no files |
+| `gmcl_lucid_<platform>.dll` | client | the same without raw sockets, and with the limits below |
 | `lucid_shader_<platform>.dll` | all, optional | the shader compiler, without it `lucid.shader` is missing |
 
 `<platform>` is `linux64`, `win64` or `osx64`. The files go into `garrysmod/lua/bin`.
 
-Any server a player joins can run Lua on their client, so the client build is compiled without what such a server must not reach.
+Any server a player joins can run Lua on their client, so the client is a build of its own, see [Clients](#clients).
 
 ## Design
 
@@ -37,7 +37,7 @@ Any server a player joins can run Lua on their client, so the client build is co
 - `lucid.fs.watch` reports changes in folders within about 10 ms, without what is in their folders. It ends when a folder is removed or replaced.
 - Requests with own DNS servers or `public_only` share neither connections nor DNS answers with others.
 
-Dreamwork wraps this in `dreamwork.engine.tcp`, `std.http.client`, `std.WebSocket`, `dreamwork.vfs`, `std.compress` and `std.checksum`, use those instead of the global `lucid`.
+Dreamwork wraps this in `dreamwork.engine.lucid`, `dreamwork.engine.tcp`, `std.http.client`, `std.WebSocket`, `dreamwork.vfs`, `std.compress` and `std.checksum`, use those instead of the global `lucid`.
 
 ## WebAssembly modules
 
@@ -73,11 +73,14 @@ Builds with a Nix compiler need `patchelf --remove-rpath` before they are used o
 
 ## Clients
 
-Every server that a player joins can run Lua, so the client is a build of its own without sockets and HTTP. Its files are the ones in `data/`: nothing else can be read or changed, programs can't be written, there is no limit for the size. What it has is limited in C++, Lua can't change it:
+Every server that a player joins can run Lua, so the client is a build of its own without raw sockets. Its files are the ones in `data/`: nothing else can be read or changed, programs can't be written, there is no limit for the size. What it has is limited in C++, Lua can't change it:
 
 - one job decodes at most 512 MiB, whatever `limit` asks for
 - jobs that wait and results that nobody polled take at most 1 GiB, then `run` and `compile` return nothing until some are polled
 - the LZMA encoder uses dictionaries up to 64 MiB
+- HTTP and WebSockets reach public addresses. On the computer of the player only the ports 27005, 27015 - 27030 ( games made with Source ) and 27080 - 27099 ( for local servers of developers ) are open. The home network is not reachable. This is checked for the real address of every connection, so after DNS and redirects, and public addresses that belong to the computer or its IPv6 network count as local
+- DNS is the one of the system, `dns`, `proxy` and `connect` are refused
+- at most 1024 requests and WebSockets at once
 
 The launch option `-lucid_dev` takes these limits away, for developers. It is read from the command line of the process. `lucid.limited` tells whether they apply.
 

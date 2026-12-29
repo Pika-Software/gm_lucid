@@ -78,6 +78,9 @@ struct HttpRequest {
     std::string proxy;             // the environment is never used
     bool http1 = false;            // never HTTP/2, which else is used if the server has it ( https only )
     bool public_only = false;      // refuses every address that is not on the public internet
+    // Set by Limits::network: public addresses and a few ports of this computer ( is_local_port ), nothing of the home network,
+    // DNS of the system, no proxy and no `connect`.
+    bool restricted = false;
     // A WebSocket: ws:// or wss://, no method, body, timeout and redirects. `connect_timeout_ms` is for the whole handshake,
     // `max_size` for one message. Answers: Response ( 101 ), any number of Message, Close.
     bool websocket = false;
@@ -102,6 +105,7 @@ struct Limits {
     std::size_t output = static_cast<std::size_t>(-1);  // the most that one job may decode, whatever Lua asks for
     std::size_t memory = static_cast<std::size_t>(-1);  // jobs that wait and results that nobody polled yet
     std::uint32_t dictionary = static_cast<std::uint32_t>(-1);  // of the LZMA encoder, it takes 11 times as much memory
+    bool network = false;  // makes every request HttpRequest::restricted
 };
 
 class Http;
@@ -133,7 +137,6 @@ public:
     bool close(Id id, bool abort);
     std::optional<std::size_t> unsent(Id id) const;
 
-#if defined(LUCID_HTTP)
     // `close` cancels.
     Id request(HttpRequest request);
     // Of a request with `stream`, from the start on. `false` if it ended or this is more than `body_size`.
@@ -144,14 +147,12 @@ public:
     // Of a WebSocket, `false` if it is not open. Messages still come until the Close event.
     bool send_message(Id id, std::string data, bool binary);
     bool close_socket(Id id, int code, std::string reason);
-#endif
 
     // Runs the job on another thread, answered by one Result event. The views of `job` are not used, but the strings.
     // Throws std::system_error if there is no thread. 0 if Limits::memory is used up: poll, then try again.
     Id run(codec::Job job, std::string_view data, std::string_view extra);
     Id run_shader(std::string_view request);
 
-#if defined(LUCID_FILES)
     // Nothing if the module is not in a game.
     bool has_files() const { return !root_.empty(); }
     // Before anything else.
@@ -163,7 +164,6 @@ public:
     Id start_file(files::Request request);
     // Paths like the ones of files, those that do not exist are skipped. `close` ends it.
     Id watch(const std::vector<std::string> &folders);
-#endif
 
     std::optional<Event> poll();
 
@@ -224,17 +224,13 @@ private:
     // loop thread
     std::unordered_map<Id, Socket *> sockets_;
     std::vector<char> read_buffer_;
-#if defined(LUCID_HTTP)
     std::unique_ptr<Http> http_;
-#endif
-#if defined(LUCID_FILES)
     std::unique_ptr<Watches> watches_;
     // Lua thread
     std::string root_;
     files::Scope scope_ = files::Scope::WriteData;
     std::unique_ptr<files::Files> files_;
     std::unique_ptr<Workers> file_workers_;  // own ones: a slow disk may not hold up compression
-#endif
     bool stopping_ = false;
 };
 

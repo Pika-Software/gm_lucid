@@ -2,9 +2,7 @@
 
 #include "watch.hpp"
 
-#if defined(LUCID_HTTP)
 #include "http.hpp"
-#endif
 
 #include <chrono>
 #include <future>
@@ -124,9 +122,7 @@ Runtime::Runtime() : read_buffer_(64 * 1024) {
 
 Runtime::~Runtime() {
     workers_.reset();  // jobs emit events, the loop still has to be there
-#if defined(LUCID_FILES)
     file_workers_.reset();  // everything is written
-#endif
     if (!loop_ready_) return;
     post([this] { stop_loop(); });
     thread_.join();
@@ -138,12 +134,8 @@ void Runtime::stop_loop() {
     std::vector<Socket *> open;
     for (const auto &entry : sockets_) open.push_back(entry.second);
     for (Socket *socket : open) finish(socket, {});
-#if defined(LUCID_HTTP)
     http_.reset();
-#endif
-#if defined(LUCID_FILES)
     watches_.reset();
-#endif
     uv_close(reinterpret_cast<uv_handle_t *>(&wake_), nullptr);
 }
 
@@ -202,9 +194,7 @@ std::optional<Event> Runtime::poll() {
             if (left <= kMaxUnread / 2 && event.link->paused.exchange(false)) {
                 const Id id = event.id;
                 post([this, id] {
-#if defined(LUCID_HTTP)
                     if (http_ != nullptr && http_->resume(id)) return;
-#endif
                     if (Socket *socket = find(id)) start_reading(socket);
                 });
             }
@@ -366,8 +356,8 @@ std::optional<std::size_t> Runtime::unsent(Id id) const {
     return known->link->unsent.load();
 }
 
-#if defined(LUCID_HTTP)
 Id Runtime::request(HttpRequest request) {
+    if (limits_.network) request.restricted = true;
     const Id id = next_id_++;
     auto link = std::make_shared<Link>();
     Known &known = known_.emplace(id, Known{link}).first->second;
@@ -435,7 +425,6 @@ bool Runtime::close_socket(Id id, int code, std::string reason) {
     });
     return true;
 }
-#endif
 
 // also a job without any data costs something
 constexpr std::size_t kJobSize = 16 * 1024;
@@ -500,7 +489,6 @@ Id Runtime::run_shader(std::string_view request) {
     });
 }
 
-#if defined(LUCID_FILES)
 void Runtime::set_root(std::string root, files::Scope scope) {
     root_ = std::move(root);
     scope_ = scope;
@@ -567,7 +555,6 @@ Id Runtime::watch(const std::vector<std::string> &folders) {
     });
     return id;
 }
-#endif
 
 const Runtime::Known *Runtime::usable(Id id) const {
     const auto found = known_.find(id);
@@ -717,12 +704,8 @@ void Runtime::connect_next(Socket *socket, std::string error) {
 }
 
 void Runtime::end_socket(Id id, bool abort) {
-#if defined(LUCID_HTTP)
     if (http_ != nullptr && http_->cancel(id)) return;
-#endif
-#if defined(LUCID_FILES)
     if (watches_ != nullptr && watches_->stop(id)) return;
-#endif
     Socket *socket = find(id);
     if (socket == nullptr || socket->state == Socket::State::Lingering) return;
     if (abort || socket->state != Socket::State::Open) {

@@ -29,8 +29,10 @@ class Server {
 public:
     using Reply = std::function<std::string(const std::string &)>;
 
-    explicit Server(Reply reply, bool keep_open = false) : reply_(std::move(reply)), keep_open_(keep_open) {
-        const ListenResult result = runtime_.listen({"127.0.0.1", 0});
+    // takes the first port that is free, 0 is any
+    explicit Server(Reply reply, bool keep_open = false, int first = 0, int last = 0) : reply_(std::move(reply)), keep_open_(keep_open) {
+        ListenResult result;
+        for (int wanted = first; wanted <= last && result.id == 0; ++wanted) result = runtime_.listen({"127.0.0.1", wanted});
         CHECK(result.id != 0);
         port = result.port;
         thread_ = std::thread([this] { run(); });
@@ -497,6 +499,103 @@ void public_only() {
     CHECK(server.connections == 1);
 }
 
+sockaddr_storage address_of(const char *text, int port) {
+    sockaddr_storage out{};
+    if (uv_ip4_addr(text, port, reinterpret_cast<sockaddr_in *>(&out)) != 0) CHECK(uv_ip6_addr(text, port, reinterpret_cast<sockaddr_in6 *>(&out)) == 0);
+    return out;
+}
+
+// What a client may connect to.
+void allowed_addresses() {
+    const std::vector<Interface> own = {
+        {address_of("127.0.0.1", 0), address_of("255.0.0.0", 0)},           {address_of("192.168.1.5", 0), address_of("255.255.255.0", 0)},
+        {address_of("93.184.216.34", 0), address_of("255.255.255.0", 0)},   {address_of("::1", 0), address_of("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 0)},
+        {address_of("2a00:1450:1:2::5", 0), address_of("ffff:ffff:ffff:ffff::", 0)}, {address_of("2a00:9999::1", 0), address_of("::", 0)},
+    };
+    const auto allowed = [&](const char *ip, int port) {
+        const sockaddr_storage address = address_of(ip, port);
+        return is_allowed(reinterpret_cast<const sockaddr *>(&address), own);
+    };
+    // this computer, by whatever name
+    for (const char *ip : {"127.0.0.1", "127.8.9.1", "::1", "93.184.216.34", "2a00:1450:1:2::5", "2a00:9999::1"}) {
+        for (const int port : {27005, 27015, 27016, 27030, 27080, 27099}) CHECK(allowed(ip, port));
+        for (const int port : {0, 22, 80, 443, 3306, 8080, 27004, 27006, 27014, 27031, 27036, 27037, 27060, 27079, 27100, 65535}) CHECK(!allowed(ip, port));
+    }
+    // the home network, on no port
+    for (const char *ip : {"192.168.1.1", "192.168.1.5", "10.0.0.1", "172.16.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "255.255.255.255", "::",
+                           "::ffff:127.0.0.1", "::ffff:192.168.1.1", "fe80::1", "fd00::1", "2a00:1450:1:2::6", "2a00:1450:1:2:ffff::1", "64:ff9b::7f00:1"}) {
+        for (const int port : {80, 27015, 27080}) CHECK(!allowed(ip, port));
+    }
+    for (const char *ip : {"1.1.1.1", "93.184.216.35", "2606:4700:4700::1111", "2a00:1450:1:3::5"}) {
+        for (const int port : {80, 443, 27015, 5000}) CHECK(allowed(ip, port));
+    }
+}
+
+void restricted() {
+    std::string target;
+    const auto reply = [&](const std::string &request) {
+        if (request.find("GET /go ") == 0) return answer("", "302 Found", "Location: " + target + "\r\n");
+        return answer("game");
+    };
+    Server game(reply, false, 27080, 27099);
+    Server secret([](const std::string &) { return answer("secret"); });
+    const std::string game_port = std::to_string(game.port), secret_port = std::to_string(secret.port);
+    Runtime runtime;
+    Limits limits;
+    limits.network = true;
+    runtime.set_limits(limits);
+
+    CHECK(get(runtime, to(game.url())).body == "game");
+    CHECK(get(runtime, to("http://localhost:" + game_port + "/")).body == "game");
+    const auto refused = [&](HttpRequest request, const char *part) {
+        request.redirects = 5;
+        const Result result = get(runtime, std::move(request));
+        CHECK(result.error.find(part) != std::string::npos && result.body.empty());
+    };
+    refused(to(secret.url()), "27080-27099");
+    refused(to("http://localhost:" + secret_port + "/"), "not public");
+    refused(to("http://2130706433:" + secret_port + "/"), "not public");
+    refused(to("http://[::ffff:127.0.0.1]:" + game_port + "/"), "not public");
+    refused(to("http://0.0.0.0:" + game_port + "/"), "not public");
+    refused(to("http://192.168.0.1:27015/"), "not public");
+    // from an allowed port to another one
+    for (const std::string &url : {secret.url(), "http://localhost:" + secret_port + "/", std::string("http://10.0.0.1/")}) {
+        target = url;
+        refused(to(game.url("/go")), "not public");
+    }
+    target = game.url("/end");
+    HttpRequest request = to(game.url("/go"));
+    request.redirects = 1;
+    CHECK(get(runtime, request).body == "game");
+    // Lua can ask for less, never for more
+    request = to(game.url());
+    request.public_only = true;
+    CHECK(get(runtime, request).error == "the address is not public");
+    request = to("http://a.example/");
+    request.connect = {"a.example:80:127.0.0.1:" + game_port};
+    refused(request, "can't choose the address");
+    request = to(game.url());
+    request.proxy = secret.url();
+    refused(request, "can't use a proxy");
+    request = to(game.url());
+    request.dns = "127.0.0.1:" + game_port;
+    refused(request, "can't choose DNS servers");
+    request = to("ws://127.0.0.1:" + secret_port + "/");
+    request.websocket = true;
+    refused(request, "not public");
+    CHECK(secret.connections == 0);
+
+    // a flood ends with an error, then everything goes on
+    Server silent([](const std::string &) { return std::string(); }, true, 27080, 27099);
+    std::vector<Id> ids;
+    for (std::size_t i = 0; i < Http::kMaxRestricted + 50; ++i) ids.push_back(runtime.request(to(silent.url())));
+    int too_many = 0;
+    for (std::size_t i = Http::kMaxRestricted; i < ids.size(); ++i) too_many += wait(runtime, ids[i]).error == "too many requests at once";
+    CHECK(too_many == 50);
+    for (std::size_t i = 0; i < Http::kMaxRestricted; ++i) runtime.close(ids[i], true);
+    CHECK(get(runtime, to(game.url())).body == "game");
+}
+
 void shutdown() {
     Server server([](const std::string &) { return std::string("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc"); }, true);
     const auto start = std::chrono::steady_clock::now();
@@ -575,7 +674,7 @@ int main(int argc, char **argv) {
     const std::pair<const char *, void (*)()> tests[] = {
         {"simple", simple}, {"control", control}, {"methods", methods}, {"redirects", redirects}, {"compressed", compressed}, {"refused_input", refused_input},
         {"failing", failing}, {"large", large}, {"stream", stream}, {"upload", upload}, {"pause", pause}, {"many", many}, {"addresses", addresses},
-        {"public_only", public_only}, {"shutdown", shutdown},
+        {"public_only", public_only}, {"allowed_addresses", allowed_addresses}, {"restricted", restricted}, {"shutdown", shutdown},
     };
     for (const auto &[label, test] : tests) {
         if (argc > 1 && std::strcmp(argv[1], label) != 0) continue;

@@ -32,7 +32,7 @@ constexpr int kVersion = 2;
 #if defined(LUCID_CLIENT)
 // Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
 // the player does not. Only the launch option takes the limits away, nothing that Lua can do.
-constexpr Limits kClientLimits{512u * 1024 * 1024, 1024u * 1024 * 1024, 64u * 1024 * 1024};
+constexpr Limits kClientLimits{512u * 1024 * 1024, 1024u * 1024 * 1024, 64u * 1024 * 1024, true};
 #endif
 
 // What the functions of one Lua state share.
@@ -287,6 +287,8 @@ int tcp_close(lua_State *L) {
     return 1;
 }
 
+#endif
+
 // Reads one field of the options, `read` gets it at the top of the stack. Nothing for nil.
 template <typename Read>
 void option(lua_State *L, const char *name, Read read) {
@@ -404,8 +406,6 @@ int tcp_unsent(lua_State *L) {
     lua_pushnumber(L, static_cast<double>(*size));
     return 1;
 }
-
-#endif
 
 // operation, path, data or target?, offset?, length?
 files::Request check_file(lua_State *L) {
@@ -549,7 +549,7 @@ void push_library(lua_State *L, State *state) {
 
 #if !defined(LUCID_CLIENT)
     // Any server can run Lua on a client. Raw sockets there would open the player's home network to it, so the client
-    // module is built without them ( and without HTTP ): no setting and no Lua code can bring them back.
+    // module is built without them: no setting and no Lua code can bring them back.
     lua_createtable(L, 0, 6);
     set_function<tcp_listen>(L, "listen", state);
     set_function<tcp_connect>(L, "connect", state);
@@ -558,6 +558,7 @@ void push_library(lua_State *L, State *state) {
     set_function<tcp_abort>(L, "abort", state);
     set_function<tcp_unsent>(L, "unsent", state);
     lua_setfield(L, -2, "tcp");
+#endif
 
     lua_createtable(L, 0, 6);
     set_function<http_request>(L, "request", state);
@@ -575,7 +576,6 @@ void push_library(lua_State *L, State *state) {
     set_function<tcp_abort>(L, "abort", state);
     set_function<tcp_unsent>(L, "unsent", state);
     lua_setfield(L, -2, "ws");
-#endif
 
     // only if the module is in a game
     if (state->runtime.has_files()) {

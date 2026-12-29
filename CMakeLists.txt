@@ -76,17 +76,8 @@ target_link_libraries(lucid_codec PRIVATE ZLIB::ZLIB liblzma lucid_lz4 lucid_xxh
 
 add_library(lucid_core STATIC src/core/runtime.cpp src/core/threads.cpp src/core/system.cpp src/core/shader.cpp src/core/module_folder.cpp src/core/http.cpp
     src/core/websocket.cpp src/core/files.cpp src/core/watch.cpp src/core/text.cpp)
-target_compile_definitions(lucid_core PUBLIC LUCID_HTTP LUCID_FILES)
-target_link_libraries(lucid_core PUBLIC uv_a lucid_codec PRIVATE libcurl_static ZLIB::ZLIB lucid_options)
-add_library(lucid_core_client STATIC src/core/runtime.cpp src/core/threads.cpp src/core/system.cpp src/core/shader.cpp src/core/module_folder.cpp
-    src/core/files.cpp src/core/watch.cpp src/core/text.cpp)
-target_compile_definitions(lucid_core_client PUBLIC LUCID_FILES)
-target_link_libraries(lucid_core_client PUBLIC uv_a lucid_codec PRIVATE lucid_options)
-
-foreach(core lucid_core lucid_core_client)
-    target_include_directories(${core} PRIVATE modules/shadercompiler/native)
-    target_link_libraries(${core} PRIVATE ${CMAKE_DL_LIBS})
-endforeach()
+target_link_libraries(lucid_core PUBLIC uv_a lucid_codec PRIVATE libcurl_static ZLIB::ZLIB lucid_options ${CMAKE_DL_LIBS})
+target_include_directories(lucid_core PRIVATE modules/shadercompiler/native)
 # made of the WebAssembly module, which needs another toolchain
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/modules/shadercompiler/dist/c/hlslc.h AND NOT MSVC)
     add_subdirectory(modules/shadercompiler/native)
@@ -94,11 +85,11 @@ else()
     message(STATUS "Without the shader compiler, scripts/modules.sh shadercompiler makes what it needs")
 endif()
 
-# gmsv_ is the server and the menu, gmcl_ the client. The client is a separate build because it lacks what a server that a
-# player joins must not reach.
-function(lucid_module target name core)
+# gmsv_ is the server and the menu, gmcl_ the client. The client is a separate build: raw sockets are not in the
+# table and the limits of `kClientLimits` apply.
+function(lucid_module target name)
     add_library(${target} MODULE src/module.cpp src/lua/api.cpp $<$<BOOL:${LUCID_BENCH}>:${CMAKE_CURRENT_SOURCE_DIR}/src/bench.cpp>)
-    target_link_libraries(${target} PRIVATE ${core} lucid_options)
+    target_link_libraries(${target} PRIVATE lucid_core lucid_options)
     target_compile_definitions(${target} PRIVATE ${ARGN} $<$<BOOL:${LUCID_BENCH}>:LUCID_BENCH>)
     set_target_properties(${target} PROPERTIES PREFIX "" OUTPUT_NAME "${name}_${suffix}" SUFFIX ".dll")
     if(MINGW)
@@ -109,8 +100,8 @@ function(lucid_module target name core)
     endif()
 endfunction()
 
-lucid_module(lucid_server gmsv_lucid lucid_core)
-lucid_module(lucid_client gmcl_lucid lucid_core_client LUCID_CLIENT)
+lucid_module(lucid_server gmsv_lucid)
+lucid_module(lucid_client gmcl_lucid LUCID_CLIENT)
 
 if(LUCID_FUZZ)
     add_executable(codec_fuzz tests/codec_fuzz.cpp)

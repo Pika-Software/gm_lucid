@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // The core knows nothing about Lua. One Runtime belongs to one Lua state: the server and the menu can live in one process
@@ -29,14 +30,34 @@ struct Link {
 };
 
 struct Event {
-    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close };
+    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close, Response };
 
     Type type;
     Id id = 0;
     Id peer = 0;                 // Accept: id of the new connection
-    int port = 0;                // Connect, Accept
-    std::string data{};          // Data: bytes, Connect / Accept: address, Close: error or empty
+    int port = 0;                // Connect, Accept, Response: status
+    std::string data{};          // Data: bytes, Connect / Accept: address, Close: error or empty, Response: header lines
     std::shared_ptr<Link> link{};  // Accept, Data
+    std::string url{};           // Response: after redirects
+    std::string address{};       // Response: IP that answered
+};
+
+// One HTTP exchange. Answers: Response, any number of Data, Close ( without error: the body is complete ).
+struct HttpRequest {
+    std::string url;
+    std::string method = "GET";
+    std::vector<std::pair<std::string, std::string>> headers;  // sent as given, nothing identifies us without them
+    std::optional<std::string> body;
+    std::uint64_t timeout_ms = 0;  // everything together, 0 is no limit ( event streams )
+    std::uint64_t connect_timeout_ms = 30000;
+    int redirects = 0;             // how many are followed
+    std::uint64_t max_size = 256 * 1024 * 1024;  // 0 is no limit
+    int ip_version = 0;            // 4, 6 or 0 for both
+    std::vector<std::string> connect;  // "host:port:address:port", where to connect instead. Host header and TLS keep the name
+    std::string dns;               // "address[:port],..." instead of the servers of the system
+    std::string ca;                // PEM, only for the tests: Lua always gets the certificates of the system
+    std::string proxy;             // the environment is never used
+    bool public_only = false;      // refuses every address that is not on the public internet
 };
 
 struct ListenOptions {
@@ -51,6 +72,8 @@ struct ListenResult {
     int port = 0;
     std::string error;
 };
+
+class Http;
 
 class Runtime {
 public:
@@ -73,6 +96,11 @@ public:
     // Sends what is queued, then closes. `abort` drops it. Both are answered by one Close event.
     bool close(Id id, bool abort);
     std::optional<std::size_t> unsent(Id id) const;
+
+#if defined(LUCID_HTTP)
+    // `close` cancels.
+    Id request(HttpRequest request);
+#endif
 
     std::optional<Event> poll();
 
@@ -124,6 +152,9 @@ private:
     // loop thread
     std::unordered_map<Id, Socket *> sockets_;
     std::vector<char> read_buffer_;
+#if defined(LUCID_HTTP)
+    std::unique_ptr<Http> http_;
+#endif
     bool stopping_ = false;
 };
 

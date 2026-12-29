@@ -20,7 +20,7 @@ jobs:
       - run: sudo sysctl vm.mmap_rnd_bits=28
       - run: cmake --preset ${{ matrix.preset }}
       - run: cmake --build --preset ${{ matrix.preset }} --parallel
-      - run: ./build/${{ matrix.preset }}/core_test
+      - run: ctest --test-dir build/${{ matrix.preset }} --output-on-failure
   module:
     strategy:
       fail-fast: false

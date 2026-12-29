@@ -29,6 +29,8 @@ constexpr int upvalue(int index) { return kGlobals - index; }
     X(void, lua_pushcclosure, (lua_State *, lua_CFunction, int))     \
     X(void, lua_createtable, (lua_State *, int, int))                \
     X(void, lua_setfield, (lua_State *, int, const char *))          \
+    X(void, lua_getfield, (lua_State *, int, const char *))          \
+    X(int, lua_next, (lua_State *, int))                             \
     X(void, lua_rawset, (lua_State *, int))                          \
     X(void, lua_rawget, (lua_State *, int))                          \
     X(void, lua_rawseti, (lua_State *, int, int))                    \

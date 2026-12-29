@@ -1,0 +1,399 @@
+// Tests of the HTTP client without Lua. Usage: http_test [name], or for tests/https.py: http_test --get <url> [option=value]...
+#include "../src/core/http.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <sstream>
+
+using namespace lucid;
+using Type = Event::Type;
+
+namespace {
+
+int failures = 0;
+
+#define CHECK(condition)                                                  \
+    do {                                                                  \
+        if (!(condition)) {                                               \
+            std::printf("  %s:%d: %s\n", __FILE__, __LINE__, #condition); \
+            ++failures;                                                   \
+        }                                                                 \
+    } while (0)
+
+// Answers with what `reply` makes of a whole request, in an own runtime and thread.
+class Server {
+public:
+    using Reply = std::function<std::string(const std::string &)>;
+
+    explicit Server(Reply reply, bool keep_open = false) : reply_(std::move(reply)), keep_open_(keep_open) {
+        const ListenResult result = runtime_.listen({"127.0.0.1", 0});
+        CHECK(result.id != 0);
+        port = result.port;
+        thread_ = std::thread([this] { run(); });
+    }
+    ~Server() {
+        stop_ = true;
+        thread_.join();
+    }
+
+    std::string url(const std::string &path = "/") const { return "http://127.0.0.1:" + std::to_string(port) + path; }
+
+    int port = 0;
+    std::atomic<int> connections{0};
+
+private:
+    void run() {
+        std::map<Id, std::string> inputs;
+        while (!stop_) {
+            const auto event = runtime_.poll();
+            if (!event) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            if (event->type == Type::Accept) connections += 1;
+            if (event->type == Type::Close) inputs.erase(event->id);
+            if (event->type != Type::Data) continue;
+            std::string &input = inputs[event->id] += event->data;
+            const std::size_t end = input.find("\r\n\r\n");
+            if (end == std::string::npos) continue;
+            std::size_t body = 0;
+            if (const std::size_t at = input.find("Content-Length: "); at < end) body = std::stoul(input.substr(at + 16, 20));
+            if (input.size() < end + 4 + body) continue;
+            const std::string request = std::move(input);
+            input.clear();
+            runtime_.send(event->id, reply_(request));
+            if (!keep_open_) runtime_.close(event->id, false);
+        }
+    }
+
+    Reply reply_;
+    bool keep_open_;
+    std::atomic<bool> stop_{false};
+    Runtime runtime_;
+    std::thread thread_;
+};
+
+std::string answer(const std::string &body, const std::string &status = "200 OK", const std::string &headers = "") {
+    return "HTTP/1.1 " + status + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n" + headers + "\r\n" + body;
+}
+
+struct Result {
+    int status = 0, responses = 0;
+    std::string headers, body, url, address, error;
+    bool closed = false;
+};
+
+Result wait(Runtime &runtime, Id id, int ms = 10000) {
+    Result result;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (!result.closed && std::chrono::steady_clock::now() < end) {
+        auto event = runtime.poll();
+        if (!event) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        if (event->id != id) continue;
+        if (event->type == Type::Response) {
+            result.responses += 1;
+            result.status = event->port;
+            result.headers = event->data;
+            result.url = event->url;
+            result.address = event->address;
+        } else if (event->type == Type::Data) {
+            CHECK(result.responses == 1);
+            result.body += event->data;
+        } else if (event->type == Type::Close) {
+            result.closed = true;
+            result.error = event->data;
+        }
+    }
+    CHECK(result.closed);
+    return result;
+}
+
+Result get(Runtime &runtime, HttpRequest request) { return wait(runtime, runtime.request(std::move(request))); }
+
+HttpRequest to(const std::string &url) {
+    HttpRequest request;
+    request.url = url;
+    return request;
+}
+
+void simple() {
+    Server server([](const std::string &request) { return answer(request, "200 OK", "X-Test: a\r\nX-Test: b\r\n"); });
+    Runtime runtime;
+    const Result result = get(runtime, to(server.url("/a?b=c")));
+    CHECK(result.status == 200 && result.error.empty() && result.responses == 1);
+    CHECK(result.address == "127.0.0.1" && result.url == server.url("/a?b=c"));
+    CHECK(result.headers.find("X-Test: a\r\nX-Test: b\r\n") != std::string::npos);
+    // nothing that was not asked for
+    CHECK(result.body == "GET /a?b=c HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(server.port) + "\r\n\r\n");
+}
+
+void control() {
+    Server server([](const std::string &request) { return answer(request); });
+    Runtime runtime;
+    const std::string port = std::to_string(server.port);
+    HttpRequest request = to("http://game.example/x");
+    request.headers = {{"User-Agent", "Mozilla/5.0 (dream)"}, {"X-Empty", ""}};
+    request.connect = {"game.example:80:127.0.0.1:" + port};
+    Result result = get(runtime, std::move(request));
+    CHECK(result.body == "GET /x HTTP/1.1\r\nHost: game.example\r\nUser-Agent: Mozilla/5.0 (dream)\r\nX-Empty:\r\n\r\n");
+    CHECK(result.address == "127.0.0.1");
+
+    // the name was pinned for that request only
+    result = get(runtime, to("http://game.example:1/x"));
+    CHECK(result.status == 0 && !result.error.empty());
+
+    request = to(server.url());
+    request.headers = {{"Host", "other.example"}};
+    CHECK(get(runtime, std::move(request)).body == "GET / HTTP/1.1\r\nHost: other.example\r\n\r\n");
+}
+
+void methods() {
+    Server server([](const std::string &request) { return request.rfind("HEAD", 0) == 0 ? answer("") : answer(request); });
+    Runtime runtime;
+    for (const char *method : {"POST", "PUT", "PATCH", "DELETE"}) {
+        HttpRequest request = to(server.url());
+        request.method = method;
+        request.body = std::string("a\0b", 3);
+        const Result result = get(runtime, std::move(request));
+        CHECK(result.body.rfind(std::string(method) + " / HTTP/1.1\r\n", 0) == 0);
+        CHECK(result.body.find("Content-Length: 3\r\n\r\n") != std::string::npos);
+        CHECK(result.body.find("Content-Type") == std::string::npos);
+        CHECK(result.body.substr(result.body.size() - 3) == std::string("a\0b", 3));
+    }
+    for (const char *method : {"HEAD", "DELETE", "OPTIONS", "POST"}) {
+        HttpRequest request = to(server.url());
+        request.method = method;
+        const Result result = get(runtime, std::move(request));
+        CHECK(result.status == 200 && result.error.empty());
+        CHECK(std::strcmp(method, "HEAD") == 0 ? result.body.empty() : result.body.rfind(std::string(method) + " /", 0) == 0);
+    }
+}
+
+void redirects() {
+    Server server([](const std::string &request) {
+        if (request.find(" /end ") != std::string::npos) return answer(request);
+        if (request.find(" /file ") != std::string::npos) return answer("", "302 Found", "Location: file:///etc/passwd\r\n");
+        if (request.find(" /loop ") != std::string::npos) return answer("", "302 Found", "Location: /loop\r\n");
+        return answer("moved", "302 Found", "Location: /end\r\n");
+    });
+    Runtime runtime;
+    Result result = get(runtime, to(server.url("/start")));
+    CHECK(result.status == 302 && result.body == "moved" && result.responses == 1);
+
+    HttpRequest request = to(server.url("/start"));
+    request.redirects = 5;
+    request.method = "POST";
+    request.body = "x";
+    result = get(runtime, std::move(request));
+    CHECK(result.status == 200 && result.responses == 1 && result.url == server.url("/end"));
+    CHECK(result.body.rfind("GET /end ", 0) == 0);
+
+    for (const char *path : {"/loop", "/file"}) {
+        request = to(server.url(path));
+        request.redirects = 5;
+        result = get(runtime, std::move(request));
+        CHECK(!result.error.empty() && result.body.empty());
+    }
+}
+
+void refused_input() {
+    Runtime runtime;
+    std::vector<HttpRequest> bad(8, to("http://127.0.0.1:1/"));
+    bad[0].headers = {{"X", "a\r\nY: b"}};
+    bad[1].headers = {{"X: a\r\nY", "b"}};
+    bad[2].method = "GET / HTTP/1.1\r\nX: y\r\n\r\n";
+    bad[3].url = "http://127.0.0.1:1/\r\nX: y";
+    bad[4].url = "file:///etc/passwd";
+    bad[5].url = "ftp://127.0.0.1/";
+    bad[6].url = "";
+    bad[7].public_only = true;
+    bad[7].proxy = "http://127.0.0.1:1";
+    for (const HttpRequest &request : bad) {
+        const Result result = get(runtime, request);
+        CHECK(!result.error.empty() && result.responses == 0);
+        CHECK(result.error.find("connect") == std::string::npos);
+    }
+}
+
+void failing() {
+    Runtime runtime;
+    CHECK(!get(runtime, to("http://127.0.0.1:1/")).error.empty());
+    Server cut([](const std::string &) { return std::string("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc"); });
+    const Result result = get(runtime, to(cut.url()));
+    CHECK(result.status == 200 && result.body == "abc" && !result.error.empty());
+
+    Server silent([](const std::string &) { return std::string(); }, true);
+    HttpRequest request = to(silent.url());
+    request.timeout_ms = 200;
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(!get(runtime, std::move(request)).error.empty());
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+}
+
+void large() {
+    std::string body(24 << 20, '\0');
+    for (std::size_t i = 0; i < body.size(); ++i) body[i] = static_cast<char>(i * 31 + (i >> 12));
+    Server server([&](const std::string &) { return answer(body); });
+    Runtime runtime;
+    // nobody polls: the transfer has to wait and to go on
+    const Id id = runtime.request(to(server.url()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const Result result = wait(runtime, id);
+    CHECK(result.body == body && result.error.empty());
+
+    HttpRequest request = to(server.url());
+    request.max_size = 1000000;
+    const Result limited = get(runtime, std::move(request));
+    CHECK(limited.error.find("larger") != std::string::npos && limited.body.size() <= 1000000);
+
+    request = to(server.url());
+    request.max_size = 0;
+    CHECK(get(runtime, std::move(request)).body == body);
+
+    Server echo([](const std::string &input) { return answer(input.substr(input.find("\r\n\r\n") + 4)); });
+    request = to(echo.url());
+    request.method = "PUT";
+    request.body = body;
+    CHECK(get(runtime, std::move(request)).body == body);
+}
+
+void stream() {
+    // the head has to arrive before the body, and cancelling ends it
+    Server server([](const std::string &) { return std::string("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"); }, true);
+    Runtime runtime;
+    const Id id = runtime.request(to(server.url()));
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::optional<Event> event;
+    while (!event && std::chrono::steady_clock::now() < end) event = runtime.poll();
+    CHECK(event && event->type == Type::Response && event->port == 200);
+    CHECK(!runtime.send(id, "x"));
+    CHECK(runtime.close(id, true));
+    CHECK(!runtime.close(id, true));
+    const Result result = wait(runtime, id);
+    CHECK(result.error.empty() && result.responses == 0);
+}
+
+void many() {
+    Server server([](const std::string &request) { return answer(request.substr(4, request.find(' ', 4) - 4)); }, true);
+    Runtime runtime;
+    std::map<Id, std::string> open, bodies;
+    for (int i = 0; i < 500; ++i) {
+        const std::string path = "/" + std::to_string(i);
+        open[runtime.request(to(server.url(path)))] = path;
+    }
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!open.empty() && std::chrono::steady_clock::now() < end) {
+        const auto event = runtime.poll();
+        if (!event) continue;
+        if (event->type == Type::Data) bodies[event->id] += event->data;
+        if (event->type == Type::Close) {
+            CHECK(event->data.empty() && bodies[event->id] == open[event->id]);
+            open.erase(event->id);
+        }
+    }
+    CHECK(open.empty());
+    CHECK(server.connections <= 16);  // reused
+}
+
+bool allowed(const char *text) {
+    sockaddr_storage address{};
+    if (uv_ip4_addr(text, 1, reinterpret_cast<sockaddr_in *>(&address)) != 0) {
+        CHECK(uv_ip6_addr(text, 1, reinterpret_cast<sockaddr_in6 *>(&address)) == 0);
+    }
+    return is_public(reinterpret_cast<const sockaddr *>(&address));
+}
+
+void addresses() {
+    for (const char *text : {"0.0.0.0", "10.0.0.1", "100.64.0.1", "100.127.255.255", "127.0.0.1", "127.9.9.9", "169.254.169.254",
+                             "172.16.0.1", "172.31.255.255", "192.168.1.1", "192.0.2.1", "198.18.0.1", "198.19.255.255", "203.0.113.1",
+                             "224.0.0.1", "255.255.255.255", "::", "::1", "::ffff:127.0.0.1", "::ffff:8.8.8.8", "::127.0.0.1",
+                             "64:ff9b::7f00:1", "64:ff9b:1::1", "2002:7f00:1::", "2002:c0a8:101::1", "2001::1", "2001:db8::1", "3fff::1",
+                             "fc00::1", "fd12::1", "fe80::1", "ff02::1"}) {
+        if (allowed(text)) std::printf("  %s is not public\n", text), ++failures;
+    }
+    for (const char *text : {"1.1.1.1", "8.8.8.8", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "126.0.0.1", "128.0.0.1",
+                             "172.15.0.1", "172.32.0.1", "192.167.1.1", "192.169.1.1", "198.17.0.1", "198.20.0.1", "223.255.255.255",
+                             "2606:4700:4700::1111", "2a00:1450::1", "64:ff9b::808:808", "2002:808:808::1"}) {
+        if (!allowed(text)) std::printf("  %s is public\n", text), ++failures;
+    }
+}
+
+void public_only() {
+    Server server([](const std::string &) { return answer("secret"); }, true);
+    Runtime runtime;
+    // an open connection to the same place must not help
+    CHECK(get(runtime, to(server.url())).body == "secret");
+    const std::string port = std::to_string(server.port);
+    std::vector<HttpRequest> requests = {to(server.url()), to("http://localhost:" + port + "/"), to("http://2130706433:" + port + "/"),
+                                         to("http://[::ffff:127.0.0.1]:" + port + "/"), to("http://0.0.0.0:" + port + "/"), to("http://game.example/")};
+    requests.back().connect = {"game.example:80:127.0.0.1:" + port};
+    for (HttpRequest &request : requests) {
+        request.public_only = true;
+        const Result result = get(runtime, request);
+        CHECK(result.error == "the address is not public" && result.responses == 0);
+    }
+    CHECK(server.connections == 1);
+}
+
+void shutdown() {
+    Server server([](const std::string &) { return std::string("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc"); }, true);
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 30; ++i) {
+        Runtime other;
+        Runtime runtime;
+        for (int j = 0; j < 8; ++j) {
+            HttpRequest request = to(j % 2 ? server.url() : "http://lucid.invalid/");
+            request.public_only = j % 3 == 0;
+            runtime.request(request);
+            other.request(request);
+        }
+        if (i % 3) std::this_thread::sleep_for(std::chrono::milliseconds(i % 3 * 3));
+    }
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
+}
+
+int fetch(int argc, char **argv) {
+    HttpRequest request = to(argv[2]);
+    request.timeout_ms = 8000;
+    for (int i = 3; i < argc; ++i) {
+        const std::string option = argv[i];
+        const std::string name = option.substr(0, option.find('=')), value = option.substr(option.find('=') + 1);
+        if (name == "ca") {
+            std::ostringstream text;
+            text << std::ifstream(value).rdbuf();
+            request.ca = text.str();
+        } else if (name == "dns") request.dns = value;
+        else if (name == "connect") request.connect.push_back(value);
+        else if (name == "public") request.public_only = true;
+        else if (name == "redirects") request.redirects = std::stoi(value);
+    }
+    Runtime runtime;
+    const Result result = get(runtime, std::move(request));
+    std::printf("%d|%s|%s|%s\n", result.status, result.address.c_str(), result.error.c_str(), result.body.substr(0, 200).c_str());
+    return failures;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    if (argc > 2 && std::strcmp(argv[1], "--get") == 0) return fetch(argc, argv);
+    const std::pair<const char *, void (*)()> tests[] = {
+        {"simple", simple}, {"control", control}, {"methods", methods}, {"redirects", redirects}, {"refused_input", refused_input},
+        {"failing", failing}, {"large", large}, {"stream", stream}, {"many", many}, {"addresses", addresses},
+        {"public_only", public_only}, {"shutdown", shutdown},
+    };
+    for (const auto &[label, test] : tests) {
+        if (argc > 1 && std::strcmp(argv[1], label) != 0) continue;
+        const int before = failures;
+        test();
+        std::printf("%s: %s\n", label, failures == before ? "ok" : "FAILED");
+        std::fflush(stdout);
+    }
+    return failures == 0 ? 0 : 1;
+}

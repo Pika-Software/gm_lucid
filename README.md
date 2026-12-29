@@ -5,7 +5,7 @@ The native module of [Dreamwork](https://github.com/Pika-Software/dreamwork) for
 | file | realm | contents |
 | --- | --- | --- |
 | `gmsv_lucid_<platform>.dll` | server, menu | everything |
-| `gmcl_lucid_<platform>.dll` | client | no raw sockets |
+| `gmcl_lucid_<platform>.dll` | client | no raw sockets, no HTTP |
 
 `<platform>` is `linux64`, `win64` or `osx64`. The files go into `garrysmod/lua/bin`.
 
@@ -19,7 +19,11 @@ Any server a player joins can run Lua on their client, so the client build is co
 - Only the Lua C API of the game is used, looked up when the module loads. No interfaces of the engine, so game updates have little to break.
 - A connection stops reading at 4 MiB of data that Lua did not take yet.
 
-Dreamwork wraps this in `dreamwork.engine.tcp`, use that instead of the global `lucid`.
+- HTTP is libcurl on the same loop, DNS for it c-ares. TLS is Schannel on Windows and mbedTLS elsewhere, always with a check of the certificate.
+- A request sends only the headers it was given. It can choose the address to connect to, the DNS servers and the proxy. `public_only` refuses private addresses after DNS and redirects.
+- Requests with own DNS servers or `public_only` share neither connections nor DNS answers with others.
+
+Dreamwork wraps this in `dreamwork.engine.tcp` and `std.http.client`, use those instead of the global `lucid`.
 
 ## Building
 
@@ -36,8 +40,9 @@ Builds with a Nix compiler need `patchelf --remove-rpath` before they are used o
 
 ## Known limits
 
-- A slow DNS lookup can delay a map change, libuv cannot cancel one that already runs.
+- A slow DNS lookup of `lucid.tcp.connect` can delay a map change, libuv cannot cancel one that already runs. HTTP is not affected.
+- HTTP/1.1 only, bodies are not compressed.
 
 ## License
 
-MIT, see `LICENSE`. Contains [libuv](https://github.com/libuv/libuv), also MIT.
+MIT, see `LICENSE`. Contains [libuv](https://github.com/libuv/libuv) (MIT), [curl](https://github.com/curl/curl) (curl license), [c-ares](https://github.com/c-ares/c-ares) (MIT) and [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) (Apache-2.0, not on Windows).

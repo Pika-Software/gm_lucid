@@ -1,5 +1,9 @@
 #include "runtime.hpp"
 
+#if defined(LUCID_HTTP)
+#include "http.hpp"
+#endif
+
 #include <future>
 #include <system_error>
 #include <utility>
@@ -141,6 +145,9 @@ void Runtime::stop_loop() {
     std::vector<Socket *> open;
     for (const auto &entry : sockets_) open.push_back(entry.second);
     for (Socket *socket : open) finish(socket, {});
+#if defined(LUCID_HTTP)
+    http_.reset();
+#endif
     uv_close(reinterpret_cast<uv_handle_t *>(&wake_), nullptr);
 }
 
@@ -198,6 +205,9 @@ std::optional<Event> Runtime::poll() {
             if (left <= kMaxUnread / 2 && event.link->paused.exchange(false)) {
                 const Id id = event.id;
                 post([this, id] {
+#if defined(LUCID_HTTP)
+                    if (http_ != nullptr && http_->resume(id)) return;
+#endif
                     if (Socket *socket = find(id)) start_reading(socket);
                 });
             }
@@ -358,6 +368,20 @@ std::optional<std::size_t> Runtime::unsent(Id id) const {
     return known->link->unsent.load();
 }
 
+#if defined(LUCID_HTTP)
+Id Runtime::request(HttpRequest request) {
+    const Id id = next_id_++;
+    auto link = std::make_shared<Link>();
+    known_.emplace(id, Known{link});
+    post([this, id, link, request = std::move(request)]() mutable {
+        if (stopping_) return;
+        if (http_ == nullptr) http_ = std::make_unique<Http>(&loop_, [this](Event event) { emit(std::move(event)); });
+        http_->start(id, std::move(request), std::move(link));
+    });
+    return id;
+}
+#endif
+
 const Runtime::Known *Runtime::usable(Id id) const {
     const auto found = known_.find(id);
     return found == known_.end() || found->second.closing ? nullptr : &found->second;
@@ -506,6 +530,9 @@ void Runtime::connect_next(Socket *socket, std::string error) {
 }
 
 void Runtime::close_socket(Id id, bool abort) {
+#if defined(LUCID_HTTP)
+    if (http_ != nullptr && http_->cancel(id)) return;
+#endif
     Socket *socket = find(id);
     if (socket == nullptr || socket->state == Socket::State::Lingering) return;
     if (abort || socket->state != Socket::State::Open) {

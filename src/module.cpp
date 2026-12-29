@@ -1,6 +1,8 @@
 #include "core/runtime.hpp"
 #include "lua/bind.hpp"
 
+#include <cmath>
+
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -66,6 +68,13 @@ int poll(lua_State *L) {
     case Event::Type::End:
         begin("end");
         return 2;
+    case Event::Type::Response:
+        begin("response");
+        lua_pushnumber(L, event->port);
+        push(L, event->data);
+        push(L, event->url);
+        push(L, event->address);
+        return 6;
     case Event::Type::Close:
         begin("close");
         if (event->data.empty()) return 2;
@@ -120,6 +129,65 @@ int tcp_abort(lua_State *L) {
     return 1;
 }
 
+// Reads one field of the options, `read` gets it at the top of the stack. Nothing for nil.
+template <typename Read>
+void option(lua_State *L, const char *name, Read read) {
+    lua_getfield(L, 1, name);
+    if (lua_type(L, -1) != Nil) read(name);
+    lua_settop(L, 1);
+}
+
+std::uint64_t check_seconds(lua_State *L, const char *name) {
+    const double seconds = check_number(L, -1, name);
+    if (!(seconds >= 0 && seconds <= 86400)) throw Fault(std::string(name) + " must be from 0 to 86400 seconds");
+    return static_cast<std::uint64_t>(std::ceil(seconds * 1000));
+}
+
+int http_request(lua_State *L) {
+    if (lua_type(L, 1) != Table) throw Fault("options must be a table");
+    lua_settop(L, 1);
+    HttpRequest request;
+
+    const auto text = [&](std::string &out) { return [&, L](const char *name) { out = check_string(L, -1, name); }; };
+    lua_getfield(L, 1, "url");
+    request.url = check_string(L, -1, "url");
+    lua_settop(L, 1);
+    option(L, "method", text(request.method));
+    option(L, "dns", text(request.dns));
+    option(L, "proxy", text(request.proxy));
+    option(L, "body", [&](const char *name) { request.body = std::string(check_string(L, -1, name)); });
+    option(L, "timeout", [&](const char *name) { request.timeout_ms = check_seconds(L, name); });
+    option(L, "connect_timeout", [&](const char *name) { request.connect_timeout_ms = check_seconds(L, name); });
+    option(L, "redirects", [&](const char *name) { request.redirects = static_cast<int>(check_integer(L, -1, name, 0, 100)); });
+    option(L, "max_size", [&](const char *name) { request.max_size = static_cast<std::uint64_t>(check_integer(L, -1, name, 0, 2147483647)); });
+    option(L, "public_only", [&](const char *) { request.public_only = lua_toboolean(L, -1) != 0; });
+    option(L, "ip_version", [&](const char *name) {
+        request.ip_version = static_cast<int>(check_integer(L, -1, name, 4, 6));
+        if (request.ip_version == 5) throw Fault("ip_version must be 4 or 6");
+    });
+    option(L, "headers", [&](const char *name) {
+        if (lua_type(L, -1) != Table) throw Fault("headers must be a table");
+        lua_pushnil(L);
+        while (lua_next(L, 2) != 0) {
+            std::string key(check_string(L, 3, "names of headers"));
+            request.headers.emplace_back(std::move(key), check_string(L, 4, name));
+            lua_settop(L, 3);
+        }
+    });
+    option(L, "connect", [&](const char *name) {
+        if (lua_type(L, -1) != Table) throw Fault("connect must be a table");
+        const std::size_t size = lua_objlen(L, 2);
+        for (std::size_t i = 1; i <= size; ++i) {
+            lua_rawgeti(L, 2, static_cast<int>(i));
+            request.connect.emplace_back(check_string(L, 3, name));
+            lua_settop(L, 2);
+        }
+    });
+
+    lua_pushnumber(L, self<Runtime>(L).request(std::move(request)));
+    return 1;
+}
+
 int tcp_unsent(lua_State *L) {
     const auto size = self<Runtime>(L).unsent(check_id(L));
     if (!size) return 0;
@@ -130,14 +198,14 @@ int tcp_unsent(lua_State *L) {
 #endif
 
 void push_library(lua_State *L, Runtime *runtime) {
-    lua_createtable(L, 0, 4);
+    lua_createtable(L, 0, 5);
     lua_pushnumber(L, kVersion);
     lua_setfield(L, -2, "version");
     set_function<poll>(L, "poll", runtime);
 
 #if !defined(LUCID_CLIENT)
     // Any server can run Lua on a client. Raw sockets there would open the player's home network to it, so the client
-    // module is built without them: no setting and no Lua code can bring them back.
+    // module is built without them ( and without HTTP ): no setting and no Lua code can bring them back.
     lua_createtable(L, 0, 6);
     set_function<tcp_listen>(L, "listen", runtime);
     set_function<tcp_connect>(L, "connect", runtime);
@@ -146,6 +214,11 @@ void push_library(lua_State *L, Runtime *runtime) {
     set_function<tcp_abort>(L, "abort", runtime);
     set_function<tcp_unsent>(L, "unsent", runtime);
     lua_setfield(L, -2, "tcp");
+
+    lua_createtable(L, 0, 2);
+    set_function<http_request>(L, "request", runtime);
+    set_function<tcp_abort>(L, "cancel", runtime);
+    lua_setfield(L, -2, "http");
 #endif
 
 #if defined(LUCID_BENCH)

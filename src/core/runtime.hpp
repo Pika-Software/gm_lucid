@@ -1,0 +1,130 @@
+#pragma once
+
+#include <uv.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+// The core knows nothing about Lua. One Runtime belongs to one Lua state: the server and the menu can live in one process
+// and share this library, so nothing here is global.
+namespace lucid {
+
+using Id = std::uint32_t;
+
+// What both threads know about a socket. Everything else about it belongs to the loop thread.
+struct Link {
+    std::atomic<std::size_t> unread{0};  // received, not polled yet
+    std::atomic<std::size_t> unsent{0};  // given to send(), not written yet
+    std::atomic<bool> paused{false};     // reading stopped because of `unread`
+};
+
+struct Event {
+    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close };
+
+    Type type;
+    Id id = 0;
+    Id peer = 0;                 // Accept: id of the new connection
+    int port = 0;                // Connect, Accept
+    std::string data{};          // Data: bytes, Connect / Accept: address, Close: error or empty
+    std::shared_ptr<Link> link{};  // Accept, Data
+};
+
+struct ListenOptions {
+    std::string host;
+    int port = 0;
+    int backlog = 128;
+    std::size_t limit = 1024;  // open connections, more are closed at once
+};
+
+struct ListenResult {
+    Id id = 0;
+    int port = 0;
+    std::string error;
+};
+
+class Runtime {
+public:
+    static constexpr std::size_t kMaxUnread = 4 * 1024 * 1024;
+    static constexpr std::uint64_t kLingerMs = 2000;
+
+    Runtime();
+    ~Runtime();
+    Runtime(const Runtime &) = delete;
+    Runtime &operator=(const Runtime &) = delete;
+
+    // Everything below is called by the thread of the Lua state only.
+
+    const std::string &error() const { return error_; }
+
+    ListenResult listen(ListenOptions options);
+    Id connect(std::string host, int port, std::uint64_t timeout_ms);
+    // `false` if the socket is not connected ( yet ) or closing.
+    bool send(Id id, std::string data);
+    // Sends what is queued, then closes. `abort` drops it. Both are answered by one Close event.
+    bool close(Id id, bool abort);
+    std::optional<std::size_t> unsent(Id id) const;
+
+    std::optional<Event> poll();
+
+private:
+    struct Socket;
+    struct Resolve;
+    struct Known {
+        std::shared_ptr<Link> link;
+        bool open = false;     // Lua saw it connected
+        bool closing = false;  // only its Close event is still of interest
+    };
+
+    using Task = std::function<void()>;
+
+    const Known *usable(Id id) const;
+    void post(Task task);
+    void emit(Event event);
+    void run_tasks();
+    void stop_loop();
+
+    // loop thread
+    Socket *open_socket(Id id, std::shared_ptr<Link> link);
+    Socket *find(Id id);
+    void start_reading(Socket *socket);
+    void on_connection(Socket *server, int status);
+    void on_read(Socket *socket, ssize_t size, const uv_buf_t *buffer);
+    void connect_next(Socket *socket, std::string error);
+    void finish(Socket *socket, std::string error);
+    void try_finish_linger(Socket *socket);
+    void close_socket(Id id, bool abort);
+
+    uv_loop_t loop_{};
+    uv_async_t wake_{};
+    std::thread thread_;
+    bool loop_ready_ = false;
+    std::string error_;
+    std::atomic<Id> next_id_{1};
+
+    std::mutex tasks_mutex_;
+    std::vector<Task> tasks_;
+
+    std::mutex events_mutex_;
+    std::deque<Event> events_;
+    std::atomic<std::size_t> event_count_{0};
+
+    // Lua thread: the ids Lua heard of. poll() drops the events of all others.
+    std::unordered_map<Id, Known> known_;
+
+    // loop thread
+    std::unordered_map<Id, Socket *> sockets_;
+    std::vector<char> read_buffer_;
+    bool stopping_ = false;
+};
+
+}  // namespace lucid

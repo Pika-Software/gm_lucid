@@ -1,0 +1,22 @@
+{
+    "version": 3,
+    "configurePresets": [
+        { "name": "base", "hidden": true, "generator": "Ninja", "binaryDir": "${sourceDir}/build/${presetName}", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
+        { "name": "linux64", "inherits": "base" },
+        { "name": "win64", "inherits": "base" },
+        { "name": "osx64", "inherits": "base", "cacheVariables": { "CMAKE_OSX_ARCHITECTURES": "x86_64", "CMAKE_OSX_DEPLOYMENT_TARGET": "11.0" } },
+        { "name": "mingw64", "inherits": "base", "toolchainFile": "${sourceDir}/cmake/mingw64.cmake" },
+        { "name": "bench", "inherits": "base", "cacheVariables": { "LUCID_BENCH": "ON" } },
+        { "name": "asan", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_C_FLAGS": "-fsanitize=address,undefined", "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined" } },
+        { "name": "tsan", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_C_FLAGS": "-fsanitize=thread", "CMAKE_CXX_FLAGS": "-fsanitize=thread" } }
+    ],
+    "buildPresets": [
+        { "name": "linux64", "configurePreset": "linux64" },
+        { "name": "win64", "configurePreset": "win64" },
+        { "name": "osx64", "configurePreset": "osx64" },
+        { "name": "mingw64", "configurePreset": "mingw64" },
+        { "name": "bench", "configurePreset": "bench" },
+        { "name": "asan", "configurePreset": "asan", "targets": ["core_test"] },
+        { "name": "tsan", "configurePreset": "tsan", "targets": ["core_test"] }
+    ]
+}

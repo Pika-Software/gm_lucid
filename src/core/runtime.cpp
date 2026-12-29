@@ -1,0 +1,570 @@
+#include "runtime.hpp"
+
+#include <future>
+#include <system_error>
+#include <utility>
+
+#if !defined(_WIN32)
+#include <pthread.h>
+#include <signal.h>
+#endif
+
+namespace lucid {
+namespace {
+
+std::string describe(int status) {
+    return std::string(uv_strerror(status)) + " (" + uv_err_name(status) + ")";
+}
+
+int to_address(const std::string &host, int port, sockaddr_storage &out) {
+    const char *name = host == "localhost" ? "127.0.0.1" : host.c_str();
+    if (uv_ip4_addr(name, port, reinterpret_cast<sockaddr_in *>(&out)) == 0) return 0;
+    return uv_ip6_addr(name, port, reinterpret_cast<sockaddr_in6 *>(&out));
+}
+
+std::pair<std::string, int> from_address(const sockaddr_storage &address) {
+    char name[INET6_ADDRSTRLEN] = {};
+    if (address.ss_family == AF_INET6) {
+        const auto *in6 = reinterpret_cast<const sockaddr_in6 *>(&address);
+        uv_ip6_name(in6, name, sizeof(name));
+        return {name, ntohs(in6->sin6_port)};
+    }
+    const auto *in4 = reinterpret_cast<const sockaddr_in *>(&address);
+    uv_ip4_name(in4, name, sizeof(name));
+    return {name, ntohs(in4->sin_port)};
+}
+
+std::pair<std::string, int> peer_of(const uv_tcp_t *tcp) {
+    sockaddr_storage address{};
+    int size = sizeof(address);
+    if (uv_tcp_getpeername(tcp, reinterpret_cast<sockaddr *>(&address), &size) != 0) return {"", 0};
+    return from_address(address);
+}
+
+}  // namespace
+
+struct Runtime::Socket {
+    enum class State : std::uint8_t { Listening, Connecting, Open, Lingering, Closed };
+
+    uv_tcp_t tcp{};
+    uv_timer_t timer{};
+    uv_connect_t connecting{};
+    uv_shutdown_t shutdown{};
+    int handles = 0;
+
+    Runtime *runtime = nullptr;
+    Id id = 0;
+    State state = State::Open;
+    std::shared_ptr<Link> link;
+
+    bool ended = false;     // the peer sent everything
+    bool flushed = false;   // our side is shut down
+    std::size_t queued = static_cast<std::size_t>(-1);  // lingering: unsent bytes at the last look
+
+    // listener
+    Id server = 0;          // connection: its listener
+    std::size_t limit = 0;
+    std::size_t clients = 0;
+
+    // connecting
+    std::vector<sockaddr_storage> addresses;
+    std::size_t next_address = 0;
+    bool retrying = false;  // the handle closes to be opened again for the next address
+    std::string last_error;
+};
+
+struct Runtime::Resolve {
+    uv_getaddrinfo_t request{};
+    Runtime *runtime = nullptr;
+    Id id = 0;
+    int port = 0;
+};
+
+namespace {
+
+struct Write {
+    uv_write_t request{};
+    std::string data;
+    std::shared_ptr<Link> link;
+};
+
+}  // namespace
+
+Runtime::Runtime() : read_buffer_(64 * 1024) {
+    if (const int status = uv_loop_init(&loop_); status != 0) {
+        error_ = "event loop: " + describe(status);
+        return;
+    }
+    wake_.data = this;
+    if (const int status = uv_async_init(&loop_, &wake_, [](uv_async_t *handle) {
+            static_cast<Runtime *>(handle->data)->run_tasks();
+        });
+        status != 0) {
+        error_ = "event loop: " + describe(status);
+        uv_loop_close(&loop_);
+        return;
+    }
+
+#if !defined(_WIN32)
+    // libuv writes without MSG_NOSIGNAL and the game does not ignore SIGPIPE: a peer that goes away would kill the process.
+    // The thread ( and the pool threads it starts ) inherits this mask, so signals also never interrupt the game's handlers here.
+    sigset_t all, previous;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &previous);
+#endif
+    try {
+        thread_ = std::thread([this] { uv_run(&loop_, UV_RUN_DEFAULT); });
+        loop_ready_ = true;
+    } catch (const std::system_error &failure) {
+        error_ = std::string("event loop thread: ") + failure.what();
+    }
+#if !defined(_WIN32)
+    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+#endif
+
+    if (!loop_ready_) {
+        uv_close(reinterpret_cast<uv_handle_t *>(&wake_), nullptr);
+        uv_run(&loop_, UV_RUN_DEFAULT);
+        uv_loop_close(&loop_);
+    }
+}
+
+Runtime::~Runtime() {
+    if (!loop_ready_) return;
+    post([this] { stop_loop(); });
+    thread_.join();
+    uv_loop_close(&loop_);
+}
+
+void Runtime::stop_loop() {
+    stopping_ = true;
+    std::vector<Socket *> open;
+    for (const auto &entry : sockets_) open.push_back(entry.second);
+    for (Socket *socket : open) finish(socket, {});
+    uv_close(reinterpret_cast<uv_handle_t *>(&wake_), nullptr);
+}
+
+void Runtime::post(Task task) {
+    {
+        std::lock_guard<std::mutex> lock(tasks_mutex_);
+        tasks_.push_back(std::move(task));
+    }
+    uv_async_send(&wake_);
+}
+
+void Runtime::run_tasks() {
+    std::vector<Task> tasks;
+    {
+        std::lock_guard<std::mutex> lock(tasks_mutex_);
+        tasks.swap(tasks_);
+    }
+    for (Task &task : tasks) task();
+}
+
+void Runtime::emit(Event event) {
+    if (stopping_) return;
+    std::lock_guard<std::mutex> lock(events_mutex_);
+    events_.push_back(std::move(event));
+    event_count_.store(events_.size(), std::memory_order_release);
+}
+
+std::optional<Event> Runtime::poll() {
+    // called every tick, usually with nothing to do
+    while (event_count_.load(std::memory_order_acquire) != 0) {
+        Event event;
+        {
+            std::lock_guard<std::mutex> lock(events_mutex_);
+            event = std::move(events_.front());
+            events_.pop_front();
+            event_count_.store(events_.size(), std::memory_order_release);
+        }
+
+        if (event.type == Event::Type::Close) {
+            if (known_.erase(event.id) == 0) continue;
+            return event;
+        }
+        if (event.type == Event::Type::Accept) {
+            if (usable(event.id) == nullptr) {  // the listener was closed meanwhile
+                const Id peer = event.peer;
+                post([this, peer] { close_socket(peer, true); });
+                continue;
+            }
+            known_.emplace(event.peer, Known{event.link, true});
+            return event;
+        }
+        if (event.type == Event::Type::Data) {
+            const std::size_t size = event.data.size();
+            const std::size_t left = event.link->unread.fetch_sub(size) - size;
+            if (left <= kMaxUnread / 2 && event.link->paused.exchange(false)) {
+                const Id id = event.id;
+                post([this, id] {
+                    if (Socket *socket = find(id)) start_reading(socket);
+                });
+            }
+        }
+        if (usable(event.id) == nullptr) continue;
+        if (event.type == Event::Type::Connect) known_[event.id].open = true;
+        return event;
+    }
+    return std::nullopt;
+}
+
+// --- calls of the Lua thread
+
+ListenResult Runtime::listen(ListenOptions options) {
+    // binding is quick, the caller wants to know at once if the port is taken
+    std::promise<ListenResult> promise;
+    auto future = promise.get_future();
+    const Id id = next_id_++;
+    auto link = std::make_shared<Link>();
+
+    post([this, id, link, options = std::move(options), &promise] {
+        ListenResult result;
+        sockaddr_storage address{};
+        int status = to_address(options.host, options.port, address);
+        Socket *socket = nullptr;
+        if (status == 0) {
+            socket = open_socket(id, link);
+            socket->state = Socket::State::Listening;
+            socket->limit = options.limit;
+            status = uv_tcp_bind(&socket->tcp, reinterpret_cast<const sockaddr *>(&address), 0);
+        }
+        if (status == 0) {
+            status = uv_listen(reinterpret_cast<uv_stream_t *>(&socket->tcp), options.backlog, [](uv_stream_t *stream, int code) {
+                auto *server = static_cast<Socket *>(stream->data);
+                server->runtime->on_connection(server, code);
+            });
+        }
+        if (status == 0) {
+            sockaddr_storage bound{};
+            int size = sizeof(bound);
+            uv_tcp_getsockname(&socket->tcp, reinterpret_cast<sockaddr *>(&bound), &size);
+            result.id = id;
+            result.port = from_address(bound).second;
+        } else {
+            result.error = describe(status);
+            if (socket != nullptr) finish(socket, {});
+        }
+        promise.set_value(std::move(result));
+    });
+
+    ListenResult result = future.get();
+    if (result.id != 0) known_.emplace(id, Known{std::move(link)});
+    return result;
+}
+
+Id Runtime::connect(std::string host, int port, std::uint64_t timeout_ms) {
+    const Id id = next_id_++;
+    auto link = std::make_shared<Link>();
+    known_.emplace(id, Known{link});
+
+    post([this, id, link, host = std::move(host), port, timeout_ms] {
+        Socket *socket = open_socket(id, link);
+        socket->state = Socket::State::Connecting;
+        uv_timer_start(&socket->timer, [](uv_timer_t *timer) {
+            auto *late = static_cast<Socket *>(timer->data);
+            late->runtime->finish(late, describe(UV_ETIMEDOUT));
+        }, timeout_ms, 0);
+
+        sockaddr_storage address{};
+        if (to_address(host, port, address) == 0) {
+            socket->addresses.push_back(address);
+            connect_next(socket, {});
+            return;
+        }
+
+        auto *resolve = new Resolve;
+        resolve->request.data = resolve;
+        resolve->runtime = this;
+        resolve->id = id;
+        resolve->port = port;
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        const int status = uv_getaddrinfo(&loop_, &resolve->request, [](uv_getaddrinfo_t *request, int code, addrinfo *list) {
+            std::unique_ptr<Resolve> done(static_cast<Resolve *>(request->data));
+            // the socket can be closed while the name was looked up
+            Socket *waiting = done->runtime->find(done->id);
+            if (waiting != nullptr && waiting->state == Socket::State::Connecting) {
+                for (const addrinfo *entry = list; entry != nullptr; entry = entry->ai_next) {
+                    sockaddr_storage found{};
+                    if (entry->ai_family == AF_INET) {
+                        auto *in4 = reinterpret_cast<sockaddr_in *>(&found);
+                        *in4 = *reinterpret_cast<const sockaddr_in *>(entry->ai_addr);
+                        in4->sin_port = htons(static_cast<std::uint16_t>(done->port));
+                    } else if (entry->ai_family == AF_INET6) {
+                        auto *in6 = reinterpret_cast<sockaddr_in6 *>(&found);
+                        *in6 = *reinterpret_cast<const sockaddr_in6 *>(entry->ai_addr);
+                        in6->sin6_port = htons(static_cast<std::uint16_t>(done->port));
+                    } else {
+                        continue;
+                    }
+                    waiting->addresses.push_back(found);
+                }
+                done->runtime->connect_next(waiting, describe(code != 0 ? code : UV_EAI_NONAME));
+            }
+            uv_freeaddrinfo(list);
+        }, host.c_str(), nullptr, &hints);
+        if (status != 0) {
+            delete resolve;
+            finish(socket, describe(status));
+        }
+    });
+    return id;
+}
+
+bool Runtime::send(Id id, std::string data) {
+    const Known *known = usable(id);
+    if (known == nullptr || !known->open) return false;
+    if (data.empty()) return true;
+
+    known->link->unsent += data.size();
+    post([this, id, link = known->link, data = std::move(data)]() mutable {
+        Socket *socket = find(id);
+        if (socket == nullptr || socket->state != Socket::State::Open) {
+            link->unsent -= data.size();
+            return;
+        }
+        auto *write = new Write;
+        write->request.data = write;
+        write->data = std::move(data);
+        write->link = std::move(link);
+        const uv_buf_t buffer = uv_buf_init(write->data.data(), static_cast<unsigned int>(write->data.size()));
+        const int status = uv_write(&write->request, reinterpret_cast<uv_stream_t *>(&socket->tcp), &buffer, 1, [](uv_write_t *request, int code) {
+            std::unique_ptr<Write> done(static_cast<Write *>(request->data));
+            done->link->unsent -= done->data.size();
+            auto *owner = static_cast<Socket *>(request->handle->data);
+            if (code != 0 && code != UV_ECANCELED) owner->runtime->finish(owner, describe(code));
+        });
+        if (status != 0) {
+            write->link->unsent -= write->data.size();
+            delete write;
+            finish(socket, describe(status));
+        }
+    });
+    return true;
+}
+
+bool Runtime::close(Id id, bool abort) {
+    if (usable(id) == nullptr) return false;
+    known_[id].closing = true;
+    post([this, id, abort] { close_socket(id, abort); });
+    return true;
+}
+
+std::optional<std::size_t> Runtime::unsent(Id id) const {
+    const Known *known = usable(id);
+    if (known == nullptr) return std::nullopt;
+    return known->link->unsent.load();
+}
+
+const Runtime::Known *Runtime::usable(Id id) const {
+    const auto found = known_.find(id);
+    return found == known_.end() || found->second.closing ? nullptr : &found->second;
+}
+
+// --- loop thread
+
+Runtime::Socket *Runtime::open_socket(Id id, std::shared_ptr<Link> link) {
+    auto *socket = new Socket;
+    socket->runtime = this;
+    socket->id = id;
+    socket->link = std::move(link);
+    socket->tcp.data = socket;
+    socket->timer.data = socket;
+    uv_tcp_init(&loop_, &socket->tcp);
+    uv_timer_init(&loop_, &socket->timer);
+    sockets_.emplace(id, socket);
+    return socket;
+}
+
+Runtime::Socket *Runtime::find(Id id) {
+    const auto found = sockets_.find(id);
+    return found == sockets_.end() ? nullptr : found->second;
+}
+
+void Runtime::on_connection(Socket *server, int status) {
+    // a failed accept ( out of descriptors ) concerns one connection, the listener stays
+    if (status != 0) return;
+
+    const Id id = next_id_++;
+    Socket *socket = open_socket(id, std::make_shared<Link>());
+    if (uv_accept(reinterpret_cast<uv_stream_t *>(&server->tcp), reinterpret_cast<uv_stream_t *>(&socket->tcp)) != 0 ||
+        server->clients >= server->limit) {
+        finish(socket, {});
+        return;
+    }
+
+    server->clients += 1;
+    socket->server = server->id;
+    uv_tcp_nodelay(&socket->tcp, 1);
+
+    auto [address, port] = peer_of(&socket->tcp);
+    Event event{Event::Type::Accept};
+    event.id = server->id;
+    event.peer = id;
+    event.port = port;
+    event.data = std::move(address);
+    event.link = socket->link;
+    emit(std::move(event));
+    start_reading(socket);
+}
+
+void Runtime::start_reading(Socket *socket) {
+    if (socket->ended || (socket->state != Socket::State::Open && socket->state != Socket::State::Lingering)) return;
+    uv_read_start(reinterpret_cast<uv_stream_t *>(&socket->tcp), [](uv_handle_t *handle, std::size_t, uv_buf_t *buffer) {
+        // reads are handled one after another, so all sockets share one buffer
+        auto &shared = static_cast<Socket *>(handle->data)->runtime->read_buffer_;
+        *buffer = uv_buf_init(shared.data(), static_cast<unsigned int>(shared.size()));
+    }, [](uv_stream_t *stream, ssize_t size, const uv_buf_t *buffer) {
+        auto *owner = static_cast<Socket *>(stream->data);
+        owner->runtime->on_read(owner, size, buffer);
+    });
+}
+
+void Runtime::on_read(Socket *socket, ssize_t size, const uv_buf_t *buffer) {
+    if (size == 0) return;
+    const bool lingering = socket->state == Socket::State::Lingering;
+
+    if (size == UV_EOF) {
+        socket->ended = true;
+        uv_read_stop(reinterpret_cast<uv_stream_t *>(&socket->tcp));
+        if (lingering) {
+            try_finish_linger(socket);
+        } else {
+            Event event{Event::Type::End};
+            event.id = socket->id;
+            emit(std::move(event));
+        }
+        return;
+    }
+    if (size < 0) {
+        finish(socket, lingering ? std::string() : describe(static_cast<int>(size)));
+        return;
+    }
+    if (lingering) return;
+
+    Event event{Event::Type::Data};
+    event.id = socket->id;
+    event.data.assign(buffer->base, static_cast<std::size_t>(size));
+    event.link = socket->link;
+
+    // A sender faster than Lua must wait. Pause before the event is visible: poll() resumes only what it sees paused.
+    const std::size_t unread = socket->link->unread.fetch_add(static_cast<std::size_t>(size)) + static_cast<std::size_t>(size);
+    if (unread >= kMaxUnread) {
+        uv_read_stop(reinterpret_cast<uv_stream_t *>(&socket->tcp));
+        socket->link->paused = true;
+    }
+    emit(std::move(event));
+}
+
+void Runtime::connect_next(Socket *socket, std::string error) {
+    if (socket->next_address >= socket->addresses.size()) {
+        finish(socket, std::move(error));
+        return;
+    }
+
+    if (socket->next_address != 0 && !socket->retrying) {
+        // a handle can't connect twice, open it again
+        socket->retrying = true;
+        socket->last_error = std::move(error);
+        uv_close(reinterpret_cast<uv_handle_t *>(&socket->tcp), [](uv_handle_t *handle) {
+            auto *closed = static_cast<Socket *>(handle->data);
+            Runtime *runtime = closed->runtime;
+            if (closed->state == Socket::State::Closed) {  // finish() ran while the handle closed
+                closed->retrying = false;
+                if (--closed->handles == 0) delete closed;
+                return;
+            }
+            uv_tcp_init(&runtime->loop_, &closed->tcp);
+            runtime->connect_next(closed, std::move(closed->last_error));
+        });
+        return;
+    }
+    socket->retrying = false;
+
+    const sockaddr_storage &address = socket->addresses[socket->next_address++];
+    const int status = uv_tcp_connect(&socket->connecting, &socket->tcp, reinterpret_cast<const sockaddr *>(&address), [](uv_connect_t *request, int code) {
+        auto *owner = static_cast<Socket *>(request->handle->data);
+        if (owner->state != Socket::State::Connecting) return;  // closed meanwhile
+        if (code != 0) {
+            owner->runtime->connect_next(owner, describe(code));
+            return;
+        }
+        uv_timer_stop(&owner->timer);
+        owner->state = Socket::State::Open;
+        uv_tcp_nodelay(&owner->tcp, 1);
+        auto [name, port] = peer_of(&owner->tcp);
+        Event event{Event::Type::Connect};
+        event.id = owner->id;
+        event.port = port;
+        event.data = std::move(name);
+        owner->runtime->emit(std::move(event));
+        owner->runtime->start_reading(owner);
+    });
+    if (status != 0) connect_next(socket, describe(status));
+}
+
+void Runtime::close_socket(Id id, bool abort) {
+    Socket *socket = find(id);
+    if (socket == nullptr || socket->state == Socket::State::Lingering) return;
+    if (abort || socket->state != Socket::State::Open) {
+        finish(socket, {});
+        return;
+    }
+
+    // Closing with unread input would reset the connection and the peer could lose the answer: send everything, tell the
+    // peer that we are done, then read and drop until it closes too or the time is over.
+    socket->state = Socket::State::Lingering;
+    socket->shutdown.data = socket;
+    const int status = uv_shutdown(&socket->shutdown, reinterpret_cast<uv_stream_t *>(&socket->tcp), [](uv_shutdown_t *request, int code) {
+        auto *owner = static_cast<Socket *>(request->data);
+        if (code == UV_ECANCELED) return;
+        owner->flushed = true;
+        owner->runtime->try_finish_linger(owner);
+    });
+    if (status != 0) {
+        finish(socket, {});
+        return;
+    }
+    start_reading(socket);
+    uv_timer_start(&socket->timer, [](uv_timer_t *timer) {
+        auto *late = static_cast<Socket *>(timer->data);
+        // a slow peer that still takes data gets more time
+        const std::size_t queued = uv_stream_get_write_queue_size(reinterpret_cast<uv_stream_t *>(&late->tcp));
+        if (!late->flushed && queued != 0 && queued < late->queued) {
+            late->queued = queued;
+            return;
+        }
+        late->runtime->finish(late, {});
+    }, kLingerMs, kLingerMs);
+}
+
+void Runtime::try_finish_linger(Socket *socket) {
+    if (socket->state == Socket::State::Lingering && socket->flushed && socket->ended) finish(socket, {});
+}
+
+void Runtime::finish(Socket *socket, std::string error) {
+    if (socket->state == Socket::State::Closed) return;
+    socket->state = Socket::State::Closed;
+    sockets_.erase(socket->id);
+
+    if (socket->server != 0) {
+        if (Socket *server = find(socket->server)) server->clients -= 1;
+    }
+    Event event{Event::Type::Close};
+    event.id = socket->id;
+    event.data = std::move(error);
+    emit(std::move(event));
+
+    const auto closed = [](uv_handle_t *handle) {
+        auto *owner = static_cast<Socket *>(handle->data);
+        if (--owner->handles == 0) delete owner;
+    };
+    socket->handles = 2;
+    uv_close(reinterpret_cast<uv_handle_t *>(&socket->timer), closed);
+    // while retrying the handle already closes, its callback counts it
+    if (!socket->retrying) uv_close(reinterpret_cast<uv_handle_t *>(&socket->tcp), closed);
+}
+
+}  // namespace lucid

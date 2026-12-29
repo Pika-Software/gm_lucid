@@ -1,0 +1,53 @@
+name: Build
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sanitizers:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [asan, tsan]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      # newer kernels randomize more address bits than ThreadSanitizer of GCC 11 supports
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      - run: cmake --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }} --parallel
+      - run: ./build/${{ matrix.preset }}/core_test
+  module:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: linux64 }
+          - { os: windows-latest, target: win64 }
+          # built on arm64 for x86_64, the tests run through Rosetta
+          - { os: macos-latest, target: osx64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1.13.0
+        with:
+          arch: x64
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - if: runner.os == 'macOS'
+        run: brew list ninja || brew install ninja
+      - run: cmake --preset ${{ matrix.target }}
+      - run: cmake --build --preset ${{ matrix.target }} --parallel
+      - run: ctest --test-dir build/${{ matrix.target }} --output-on-failure
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            build/${{ matrix.target }}/gmsv_lucid_${{ matrix.target }}.dll
+            build/${{ matrix.target }}/gmcl_lucid_${{ matrix.target }}.dll
+          if-no-files-found: error

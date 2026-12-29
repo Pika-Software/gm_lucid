@@ -1,4 +1,5 @@
 # Compression and checksums, all static and in every build. zlib-ng has the API of zlib, curl uses the same copy.
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(ZLIB_COMPAT ON CACHE BOOL "" FORCE)
 set(WITH_GZFILEOP OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(zlib

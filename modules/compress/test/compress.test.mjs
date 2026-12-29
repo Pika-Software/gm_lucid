@@ -118,10 +118,10 @@ test("decoders honour set_limit", () => {
   const lzw = ok(OP.lzwEncode, big, lzwExtra).out;
   api.set_limit(1000);
   try {
-    assert.match(message(run(OP.inflate, deflated)), /limit/);
-    assert.match(message(run(OP.lzmaDecode, lzma)), /limit/);
+    assert.match(message(run(OP.inflate, deflated)), /larger than/);
+    assert.match(message(run(OP.lzmaDecode, lzma)), /larger than/);
     assert.equal(run(OP.lz4Decode, lz4, [], 1 << 20).status, -1);
-    assert.match(message(run(OP.lzwDecode, lzw, lzwExtra)), /limit/);
+    assert.match(message(run(OP.lzwDecode, lzw, lzwExtra)), /larger than/);
   } finally {
     api.set_limit(1 << 28);
   }

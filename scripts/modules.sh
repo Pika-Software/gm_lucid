@@ -17,7 +17,7 @@ shell() { # name, command
 
 module() {
     case $1 in
-    compress) shell "$1" "cargo fmt --check && npm test && cp dist/compress.{wasm,aot} ../../dist/" ;;
+    compress) shell "$1" "npm test && cp dist/compress.{wasm,aot} ../../dist/" ;;
     crypto) shell "$1" "npm test && cp dist/crypto.{wasm,aot} ../../dist/" ;;
     procedural) shell "$1" "cargo fmt --check && scripts/build.sh && node test/smoke.mjs && cp dist/procedural.wasm ../../dist/" ;;
     shadercompiler) shell "$1" "scripts/build.sh && node test/job.mjs && cp dist/vkd3d-shader.wasm ../../dist/" ;;

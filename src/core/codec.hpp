@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 // One-shot compression, the formats are the ones of `std.compress`. Calls share nothing and can run in any thread.
 namespace lucid::codec {
@@ -34,7 +35,16 @@ struct Result {
     std::size_t consumed = 0;     // Inflate: size of the stream, anything can follow it
 };
 
-// Never throws, also not when the memory is over.
+// Never throws, also not when the memory is over. The codecs return errors instead of throwing them: the WebAssembly build
+// ( modules/compress ) has no exceptions, there only a lack of memory is fatal.
 Result process(const Job &job) noexcept;
+
+// For the codecs: they return false after an error.
+inline bool fail(Result &result, std::string message) {
+    result.error = std::move(message);
+    return false;
+}
+bool stopped(const Job &job, Result &result);
+bool too_large(const Job &job, Result &result);
 
 }  // namespace lucid::codec

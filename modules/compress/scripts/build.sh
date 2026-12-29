@@ -2,11 +2,13 @@
 set -eu
 
 cd "$(dirname "$0")/.."
+export EM_CACHE="${EM_CACHE:-$PWD/build/emcache}"
 mkdir -p dist
 
-cargo build --locked --target-dir target --release --target wasm32-unknown-unknown
-
-cp target/wasm32-unknown-unknown/release/compress.wasm dist/
+# the first time takes minutes: emscripten builds its libraries and liblzma tries out the compiler
+[ -f build/wasm/build.ninja ] || emcmake cmake -S . -B build/wasm -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/wasm --target compress
+cp build/wasm/compress.wasm dist/
 
 # gm_wasm's patched wamrc ( `nix build ~/Projects/gm_wasm#wamrc` ) also builds compress.aot ( x86_64 ) for the server,
 # stock wamrc output ignores gm_wasm deadlines and `close`

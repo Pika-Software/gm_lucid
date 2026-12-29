@@ -3,13 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <stdexcept>
 #include <vector>
 
 namespace lucid::codec {
 namespace {
-
-using Error = std::runtime_error;
 
 constexpr std::size_t kStopInterval = 1 << 20;
 constexpr std::uint32_t kNone = 0xFFFFFFFF;
@@ -22,16 +19,16 @@ struct Format {
     unsigned char pad = 0;
     std::string_view alphabet;
 
-    explicit Format(std::string_view extra) {
-        if (extra.size() < 4) throw Error("missing LZW options");
+    bool parse(std::string_view extra, Result &result) {
+        if (extra.size() < 4) return fail(result, "missing LZW options");
         const auto at = [&](std::size_t i) { return static_cast<unsigned char>(extra[i]); };
         const unsigned literal_bits = at(0), flags = at(2);
         max_width = at(1);
         pad = at(3);
         alphabet = extra.substr(4);
-        if (literal_bits < 1 || literal_bits > 8 || max_width < 2 || max_width > 16) throw Error("invalid LZW code width");
+        if (literal_bits < 1 || literal_bits > 8 || max_width < 2 || max_width > 16) return fail(result, "invalid LZW code width");
         if (!alphabet.empty()) {
-            if (alphabet.size() < 2 || alphabet.size() > 256 || !std::has_single_bit(alphabet.size())) throw Error("invalid LZW alphabet");
+            if (alphabet.size() < 2 || alphabet.size() > 256 || !std::has_single_bit(alphabet.size())) return fail(result, "invalid LZW alphabet");
             symbol_bits = static_cast<unsigned>(std::countr_zero(alphabet.size()));
         }
 
@@ -43,7 +40,8 @@ struct Format {
         msb = (flags & 16) != 0;
         padded = (flags & 32) != 0;
         width = std::max(static_cast<unsigned>(std::bit_width(first + early)), literal_bits + 1);
-        if (width > max_width) throw Error("invalid maximum LZW width");
+        if (width > max_width) return fail(result, "invalid maximum LZW width");
+        return true;
     }
 };
 
@@ -115,14 +113,11 @@ private:
     std::uint64_t round_ = 1;
 };
 
-void check_stop(const Job &job) {
-    if (job.stop != nullptr && job.stop->load(std::memory_order_relaxed)) throw Error("stopped");
-}
-
 }  // namespace
 
-std::string lzw_encode(const Job &job) {
-    const Format format(job.extra);
+bool lzw_encode(const Job &job, Result &result) {
+    Format format;
+    if (!format.parse(job.extra, result)) return false;
     Writer writer(format);
     writer.out.reserve(job.data.size() / 2 + 16);
 
@@ -135,9 +130,9 @@ std::string lzw_encode(const Job &job) {
 
     std::uint32_t prefix = kNone;
     for (std::size_t i = 0; i < job.data.size(); ++i) {
-        if (i % kStopInterval == 0) check_stop(job);
+        if (i % kStopInterval == 0 && stopped(job, result)) return false;
         const auto byte = static_cast<unsigned char>(job.data[i]);
-        if (byte >= format.literals) throw Error("byte does not fit into options.literal_bits");
+        if (byte >= format.literals) return fail(result, "byte does not fit into options.literal_bits");
         if (prefix != kNone) {
             std::uint64_t &slot = dictionary.at(prefix, byte);
             if (dictionary.holds(slot)) {
@@ -175,11 +170,13 @@ std::string lzw_encode(const Job &job) {
     }
     if (format.end != kNone) writer.put(format.end, width);
     writer.finish();
-    return std::move(writer.out);
+    result.output = std::move(writer.out);
+    return true;
 }
 
-std::string lzw_decode(const Job &job) {
-    const Format format(job.extra);
+bool lzw_decode(const Job &job, Result &result) {
+    Format format;
+    if (!format.parse(job.extra, result)) return false;
     std::string_view input = job.data;
     if (format.padded) {
         while (!input.empty() && static_cast<unsigned char>(input.back()) == format.pad) input.remove_suffix(1);
@@ -198,7 +195,12 @@ std::string lzw_decode(const Job &job) {
     entries.reserve(std::size_t{1} << format.max_width);
     Entry previous{0, 0};  // no length: none
 
-    std::string out;
+    std::string &out = result.output;
+    std::size_t used = 0, room = 0;  // out is larger than what is written
+    const auto done = [&] {
+        out.resize(used);
+        return true;
+    };
     const std::uint32_t limit = 1u << format.max_width;
     unsigned width = format.width, bits = 0;
     std::uint32_t buffer = 0;
@@ -206,14 +208,14 @@ std::string lzw_decode(const Job &job) {
 
     for (;;) {
         if (position >= stop_at) {
-            check_stop(job);
+            if (stopped(job, result)) return false;
             stop_at = position + kStopInterval;
         }
         while (bits < width) {
-            if (position == input.size()) return out;  // the rest is padding
+            if (position == input.size()) return done();  // the rest is padding
             std::uint32_t symbol = static_cast<unsigned char>(input[position++]);
             if (!format.alphabet.empty()) {
-                if (values[symbol] < 0) throw Error("invalid character at position " + std::to_string(position));
+                if (values[symbol] < 0) return fail(result, "invalid character at position " + std::to_string(position));
                 symbol = static_cast<std::uint32_t>(values[symbol]);
             }
             if (format.msb) buffer = (buffer << format.symbol_bits) | symbol;
@@ -224,7 +226,7 @@ std::string lzw_decode(const Job &job) {
         const std::uint32_t code = (format.msb ? buffer >> bits : buffer) & ((1u << width) - 1);
         if (!format.msb) buffer >>= width;
 
-        if (code == format.end) return out;
+        if (code == format.end) return done();
         if (code == format.clear) {
             entries.clear();
             previous.length = 0;
@@ -233,21 +235,27 @@ std::string lzw_decode(const Job &job) {
         }
 
         const std::uint32_t next = format.first + static_cast<std::uint32_t>(entries.size());
-        const std::size_t start = out.size();
+        const std::size_t start = used;
         Entry entry{start, 1};
         if (code >= format.literals) {
             if (code >= format.first && code < next) entry = entries[code - format.first];
             else if (code == next && next < limit && previous.length != 0) entry = {previous.offset, previous.length + 1};
-            else throw Error("unknown code " + std::to_string(code));
+            else return fail(result, "unknown code " + std::to_string(code));
         }
-        if (entry.length > job.limit - start) throw Error("the output is larger than " + std::to_string(job.limit) + " bytes");
+        if (entry.length > job.limit - start) return too_large(job, result);
+        if (start + entry.length > room) {
+            room = std::min(std::max({room * 2, start + entry.length, std::size_t{4096}}), job.limit);
+            out.resize(room);
+        }
+        char *const to = out.data() + start;
         if (code < format.literals) {
-            out.push_back(static_cast<char>(code));
+            *to = static_cast<char>(code);
         } else {
             // an entry that is defined by this very code overlaps what it writes, so byte by byte
-            if (out.capacity() < start + entry.length) out.reserve(std::max(out.capacity() * 2, start + entry.length));
-            for (std::size_t i = 0; i < entry.length; ++i) out.push_back(out[entry.offset + i]);
+            const char *const from = out.data() + entry.offset;
+            for (std::size_t i = 0; i < entry.length; ++i) to[i] = from[i];
         }
+        used += entry.length;
 
         if (previous.length != 0 && next < limit) {
             entries.push_back({previous.offset, previous.length + 1});

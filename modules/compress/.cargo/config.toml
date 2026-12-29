@@ -1,5 +1,0 @@
-[target.wasm32-unknown-unknown]
-rustflags = ["-C", "target-cpu=mvp", "-C", "target-feature=+sign-ext,+nontrapping-fptoint,+bulk-memory,+mutable-globals"]
-
-[unstable]
-build-std = ["std", "panic_abort"]

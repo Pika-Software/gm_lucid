@@ -78,7 +78,7 @@ struct HttpRequest {
     std::string proxy;             // the environment is never used
     bool http1 = false;            // never HTTP/2, which else is used if the server has it ( https only )
     bool public_only = false;      // refuses every address that is not on the public internet
-    // Set by Limits::network: public addresses and a few ports of this computer ( is_local_port ), nothing of the home network,
+    // Set by Limits::network: public addresses and a few ports of this computer and the home network ( is_local_port ),
     // DNS of the system, no proxy and no `connect`.
     bool restricted = false;
     // A WebSocket: ws:// or wss://, no method, body, timeout and redirects. `connect_timeout_ms` is for the whole handshake,

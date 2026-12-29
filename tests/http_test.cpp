@@ -516,14 +516,16 @@ void allowed_addresses() {
         const sockaddr_storage address = address_of(ip, port);
         return is_allowed(reinterpret_cast<const sockaddr *>(&address), own);
     };
-    // this computer, by whatever name
-    for (const char *ip : {"127.0.0.1", "127.8.9.1", "::1", "93.184.216.34", "2a00:1450:1:2::5", "2a00:9999::1"}) {
+    // this computer by whatever name, and the home network
+    for (const char *ip : {"127.0.0.1", "127.8.9.1", "::1", "93.184.216.34", "2a00:1450:1:2::5", "2a00:9999::1", "192.168.1.1", "192.168.1.5",
+                           "10.0.0.1", "10.255.255.255", "172.16.0.1", "172.31.255.255", "169.254.1.1", "100.64.0.1", "100.127.255.255", "fe80::1",
+                           "febf::1", "fd00::1", "fc00::1", "2a00:1450:1:2::6", "2a00:1450:1:2:ffff::1"}) {
         for (const int port : {27005, 27015, 27016, 27030, 27080, 27099}) CHECK(allowed(ip, port));
         for (const int port : {0, 22, 80, 443, 3306, 8080, 27004, 27006, 27014, 27031, 27036, 27037, 27060, 27079, 27100, 65535}) CHECK(!allowed(ip, port));
     }
-    // the home network, on no port
-    for (const char *ip : {"192.168.1.1", "192.168.1.5", "10.0.0.1", "172.16.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "255.255.255.255", "::",
-                           "::ffff:127.0.0.1", "::ffff:192.168.1.1", "fe80::1", "fd00::1", "2a00:1450:1:2::6", "2a00:1450:1:2:ffff::1", "64:ff9b::7f00:1"}) {
+    // what is neither, on no port
+    for (const char *ip : {"0.0.0.0", "255.255.255.255", "224.0.0.1", "192.0.2.1", "::", "::ffff:127.0.0.1", "::ffff:192.168.1.1", "fec0::1", "ff02::1",
+                           "64:ff9b::7f00:1"}) {
         for (const int port : {80, 27015, 27080}) CHECK(!allowed(ip, port));
     }
     for (const char *ip : {"1.1.1.1", "93.184.216.35", "2606:4700:4700::1111", "2a00:1450:1:3::5"}) {
@@ -557,7 +559,7 @@ void restricted() {
     refused(to("http://2130706433:" + secret_port + "/"), "not public");
     refused(to("http://[::ffff:127.0.0.1]:" + game_port + "/"), "not public");
     refused(to("http://0.0.0.0:" + game_port + "/"), "not public");
-    refused(to("http://192.168.0.1:27015/"), "not public");
+    refused(to("http://192.168.0.1:27014/"), "not public");
     // from an allowed port to another one
     for (const std::string &url : {secret.url(), "http://localhost:" + secret_port + "/", std::string("http://10.0.0.1/")}) {
         target = url;

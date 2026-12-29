@@ -78,7 +78,7 @@ Every server that a player joins can run Lua, so the client is a build of its ow
 - one job decodes at most 512 MiB, whatever `limit` asks for
 - jobs that wait and results that nobody polled take at most 1 GiB, then `run` and `compile` return nothing until some are polled
 - the LZMA encoder uses dictionaries up to 64 MiB
-- HTTP and WebSockets reach public addresses. On the computer of the player only the ports 27005, 27015 - 27030 ( games made with Source ) and 27080 - 27099 ( for local servers of developers ) are open. The home network is not reachable. This is checked for the real address of every connection, so after DNS and redirects, and public addresses that belong to the computer or its IPv6 network count as local
+- HTTP and WebSockets reach public addresses. On the computer of the player and in the home network only the ports 27005, 27015 - 27030 ( games made with Source ) and 27080 - 27099 ( for local servers of developers ) are open. This is checked for the real address of every connection, so after DNS and redirects, and public addresses that belong to the computer or its IPv6 network count as local
 - DNS is the one of the system, `dns`, `proxy` and `connect` are refused
 - at most 1024 requests and WebSockets at once
 

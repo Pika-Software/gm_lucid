@@ -18,7 +18,7 @@ struct Interface {
 bool is_local_port(int port);
 
 // What HttpRequest::restricted may connect to. `own` matters for public addresses: many computers have one, and with IPv6 the
-// whole home network does.
+// whole home network does. Both have only the local ports.
 bool is_allowed(const sockaddr *address, const std::vector<Interface> &own);
 
 // All requests of one Runtime, used by its loop thread only.

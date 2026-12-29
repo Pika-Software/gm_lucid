@@ -138,11 +138,16 @@ bool is_public(const sockaddr *address) {
 
 bool is_local_port(int port) { return port == 27005 || (port >= 27015 && port <= 27030) || (port >= 27080 && port <= 27099); }
 
+// Private, link local and carrier ( also Tailscale ) addresses.
+static bool is_home4(std::uint32_t ip) {
+    return ip >> 24 == 10 || ip >> 20 == 0xAC1 || ip >> 16 == 0xC0A8 || ip >> 16 == 0xA9FE || ip >> 22 == 0x64400000 >> 22;
+}
+
 bool is_allowed(const sockaddr *address, const std::vector<Interface> &own) {
     if (address->sa_family == AF_INET) {
         const auto *in4 = reinterpret_cast<const sockaddr_in *>(address);
         const std::uint32_t ip = ntohl(in4->sin_addr.s_addr);
-        bool here = ip >> 24 == 127;
+        bool here = ip >> 24 == 127 || is_home4(ip);
         for (const Interface &one : own) {
             here = here || (is_public4(ip) && one.address.ss_family == AF_INET &&
                             reinterpret_cast<const sockaddr_in *>(&one.address)->sin_addr.s_addr == in4->sin_addr.s_addr);
@@ -154,21 +159,22 @@ bool is_allowed(const sockaddr *address, const std::vector<Interface> &own) {
     const auto *in6 = reinterpret_cast<const sockaddr_in6 *>(address);
     std::uint8_t ip[16];
     std::memcpy(ip, &in6->sin6_addr, sizeof(ip));
-    if (std::memcmp(ip, kLoopback, sizeof(ip)) == 0) return is_local_port(ntohs(in6->sin6_port));
+    const bool local_port = is_local_port(ntohs(in6->sin6_port));
+    const bool home = (ip[0] & 0xFE) == 0xFC || (ip[0] == 0xFE && (ip[1] & 0xC0) == 0x80);  // fc00::/7, fe80::/10
+    if (home || std::memcmp(ip, kLoopback, sizeof(ip)) == 0) return local_port;
     if (!is_public6(ip)) return false;
-    bool neighbor = false;
     for (const Interface &one : own) {
         if (one.address.ss_family != AF_INET6) continue;
         std::uint8_t mine[16], mask[16];
         std::memcpy(mine, &reinterpret_cast<const sockaddr_in6 *>(&one.address)->sin6_addr, sizeof(mine));
         std::memcpy(mask, &reinterpret_cast<const sockaddr_in6 *>(&one.mask)->sin6_addr, sizeof(mask));
-        if (std::memcmp(ip, mine, sizeof(ip)) == 0) return is_local_port(ntohs(in6->sin6_port));
+        if (std::memcmp(ip, mine, sizeof(ip)) == 0) return local_port;
         // a tunnel can have a mask that covers the internet, a home network has at least 48 bits
         bool same = mask[0] == 0xFF && mask[5] == 0xFF;
         for (int i = 0; i < 16; ++i) same = same && ((ip[i] ^ mine[i]) & mask[i]) == 0;
-        neighbor = neighbor || same;
+        if (same) return local_port;
     }
-    return !neighbor;
+    return true;
 }
 
 // Connections and DNS answers are shared inside of a pool. Requests with own DNS servers or limited to public addresses
@@ -813,7 +819,7 @@ void Http::collect(Pool *pool) {
             if (transfer->too_large) error = "the response is larger than " + std::to_string(transfer->request.max_size) + " bytes";
             else if (transfer->blocked && code == CURLE_COULDNT_CONNECT) {
                 error = "the address is not public";
-                if (transfer->request.restricted && !transfer->request.public_only) error += ", on this computer clients reach only the ports 27005, 27015-27030 and 27080-27099";
+                if (transfer->request.restricted && !transfer->request.public_only) error += ", on this computer and in the home network clients reach only the ports 27005, 27015-27030 and 27080-27099";
             } else error = transfer->error[0] != '\0' ? transfer->error : curl_easy_strerror(code);
         } else if (!transfer->responded && transfer->ws == nullptr) {
             emit_response(transfer);

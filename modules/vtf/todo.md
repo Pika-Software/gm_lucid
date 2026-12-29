@@ -1,0 +1,1 @@
+- integrate https://github.com/wasm-bindgen/wasm-bindgen

@@ -43,7 +43,7 @@ jobs:
         run: node test/smoke.mjs
       - uses: actions/upload-artifact@v7
         with:
-          name: gmod-procedural-wasm
+          name: dw-procedural-wasm
           path: dist/procedural.wasm
           if-no-files-found: error
           retention-days: 14
@@ -59,7 +59,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: gmod-procedural-wasm
+          name: dw-procedural-wasm
           path: release
       - name: Package
         id: meta

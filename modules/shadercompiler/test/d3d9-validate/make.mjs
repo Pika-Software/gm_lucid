@@ -200,6 +200,15 @@ const CASES = {
   ],
 };
 
+// real shaders from shaders/*.hlsl, the first line names the profiles: `// profiles: ps_3_0`
+for (const file of fs.readdirSync(path.join(here, "shaders")).sort()) {
+  if (!file.endsWith(".hlsl")) continue;
+  const source = fs.readFileSync(path.join(here, "shaders", file), "utf8");
+  const profiles = /^\/\/ profiles: (.*)\n/.exec(source);
+  if (!profiles) throw new Error(`${file}: no '// profiles:' line`);
+  CASES[file.slice(0, -5)] = [source, profiles[1].trim().split(/\s+/)];
+}
+
 for (const dir of ["bins", "hlsl"])
   fs.mkdirSync(path.join(out, dir), { recursive: true });
 let made = 0,

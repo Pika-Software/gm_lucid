@@ -1,4 +1,4 @@
-# vkd3d-wasm
+# dw-shadercompiler-wasm
 
 [vkd3d-shader](https://gitlab.winehq.org/wine/vkd3d)'s HLSL compiler as a standalone WebAssembly module, for compiling
 HLSL to Direct3D 9 shader bytecode ( SM1-3, the bytecode inside Source engine `.vcs` files ) without a native compiler.

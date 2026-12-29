@@ -1,5 +1,5 @@
 {
-  description = "gmod-texgen-wasm: texture converter (VTF/PNG/JPEG/GIF/WebP) for Garry's Mod's Chromium 86 WebAssembly";
+  description = "dw-vtf-wasm: Dreamwork vtf worklet, texture converter (VTF/PNG/JPEG/GIF/WebP) for Garry's Mod's Chromium 86 WebAssembly";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

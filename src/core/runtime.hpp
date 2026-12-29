@@ -1,5 +1,8 @@
 #pragma once
 
+#include "codec.hpp"
+#include "threads.hpp"
+
 #include <uv.h>
 
 #include <atomic>
@@ -30,28 +33,31 @@ struct Link {
 };
 
 struct Event {
-    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close, Response };
+    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close, Response, Result };
 
     Type type;
     Id id = 0;
     Id peer = 0;                 // Accept: id of the new connection
     int port = 0;                // Connect, Accept, Response: status
-    std::string data{};          // Data: bytes, Connect / Accept: address, Close: error or empty, Response: header lines
+    std::string data{};          // Data: bytes, Connect / Accept: address, Close: error or empty, Response: header lines, Result: output or error
     std::shared_ptr<Link> link{};  // Accept, Data
     std::string url{};           // Response: after redirects
     std::string address{};       // Response: IP that answered
+    bool failed = false;         // Result
+    std::size_t consumed = 0;    // Result
 };
 
 // One HTTP exchange. Answers: Response, any number of Data, Close ( without error: the body is complete ).
+// Asks for a compressed body and decodes it, unless `headers` has an own Accept-Encoding or a Range.
 struct HttpRequest {
     std::string url;
     std::string method = "GET";
-    std::vector<std::pair<std::string, std::string>> headers;  // sent as given, nothing identifies us without them
+    std::vector<std::pair<std::string, std::string>> headers;  // sent as given, nothing else identifies us
     std::optional<std::string> body;
     std::uint64_t timeout_ms = 0;  // everything together, 0 is no limit ( event streams )
     std::uint64_t connect_timeout_ms = 30000;
     int redirects = 0;             // how many are followed
-    std::uint64_t max_size = 256 * 1024 * 1024;  // 0 is no limit
+    std::uint64_t max_size = 256 * 1024 * 1024;  // of the decoded body, 0 is no limit
     int ip_version = 0;            // 4, 6 or 0 for both
     std::vector<std::string> connect;  // "host:port:address:port", where to connect instead. Host header and TLS keep the name
     std::string dns;               // "address[:port],..." instead of the servers of the system
@@ -102,6 +108,10 @@ public:
     Id request(HttpRequest request);
 #endif
 
+    // Runs the job on another thread, answered by one Result event. The views of `job` are not used, but the strings.
+    // Throws std::system_error if there is no thread.
+    Id run(codec::Job job, std::string data, std::string extra);
+
     std::optional<Event> poll();
 
 private:
@@ -148,6 +158,7 @@ private:
 
     // Lua thread: the ids Lua heard of. poll() drops the events of all others.
     std::unordered_map<Id, Known> known_;
+    std::unique_ptr<Workers> workers_;
 
     // loop thread
     std::unordered_map<Id, Socket *> sockets_;

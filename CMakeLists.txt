@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.24)
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
@@ -42,6 +42,7 @@ FetchContent_Declare(libuv
     URL https://github.com/libuv/libuv/archive/refs/tags/v1.53.0.tar.gz
     URL_HASH SHA256=279f3f67a24bb9921fe999ca6cd5e332fade8d515873ef9ba054b70e70a31d9e)
 FetchContent_MakeAvailable(libuv)
+include(cmake/codecs.cmake)
 include(cmake/http.cmake)
 
 add_library(lucid_options INTERFACE)
@@ -51,11 +52,15 @@ else()
     target_compile_options(lucid_options INTERFACE -Wall -Wextra -Wpedantic)
 endif()
 
-add_library(lucid_core STATIC src/core/runtime.cpp src/core/http.cpp)
+# what every build has: compression and checksums reach nothing outside of the process
+add_library(lucid_codec STATIC src/core/codec.cpp src/core/lzw.cpp src/core/checksum.cpp)
+target_link_libraries(lucid_codec PRIVATE ZLIB::ZLIB liblzma lucid_lz4 lucid_xxhash lucid_options)
+
+add_library(lucid_core STATIC src/core/runtime.cpp src/core/threads.cpp src/core/http.cpp)
 target_compile_definitions(lucid_core PUBLIC LUCID_HTTP)
-target_link_libraries(lucid_core PUBLIC uv_a PRIVATE libcurl_static lucid_options)
-add_library(lucid_core_client STATIC src/core/runtime.cpp)
-target_link_libraries(lucid_core_client PUBLIC uv_a PRIVATE lucid_options)
+target_link_libraries(lucid_core PUBLIC uv_a lucid_codec PRIVATE libcurl_static lucid_options)
+add_library(lucid_core_client STATIC src/core/runtime.cpp src/core/threads.cpp)
+target_link_libraries(lucid_core_client PUBLIC uv_a lucid_codec PRIVATE lucid_options)
 
 # gmsv_ is the server and the menu, gmcl_ the client. The client is a separate build because it lacks what a server that a
 # player joins must not reach.
@@ -77,7 +82,7 @@ lucid_module(lucid_client gmcl_lucid lucid_core_client LUCID_CLIENT)
 
 if(LUCID_TESTS)
     enable_testing()
-    foreach(test core http)
+    foreach(test core codec http)
         add_executable(${test}_test tests/${test}_test.cpp)
         target_link_libraries(${test}_test PRIVATE lucid_core lucid_options)
         if(MINGW)
@@ -89,6 +94,9 @@ if(LUCID_TESTS)
     endforeach()
     find_package(Python3 COMPONENTS Interpreter)
     find_program(OPENSSL_PROGRAM openssl)
+    if(Python3_FOUND AND NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME codec_python COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/codec.py $<TARGET_FILE:codec_test>)
+    endif()
     if(Python3_FOUND AND OPENSSL_PROGRAM AND NOT CMAKE_CROSSCOMPILING)
         add_test(NAME https COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/https.py $<TARGET_FILE:http_test>)
     endif()

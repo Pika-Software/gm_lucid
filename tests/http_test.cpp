@@ -1,4 +1,5 @@
 // Tests of the HTTP client without Lua. Usage: http_test [name], or for tests/https.py: http_test --get <url> [option=value]...
+#include "../src/core/checksum.hpp"
 #include "../src/core/http.hpp"
 
 #include <chrono>
@@ -119,6 +120,7 @@ Result get(Runtime &runtime, HttpRequest request) { return wait(runtime, runtime
 HttpRequest to(const std::string &url) {
     HttpRequest request;
     request.url = url;
+    request.headers = {{"Accept-Encoding", "identity"}};  // most tests compare whole requests
     return request;
 }
 
@@ -130,7 +132,7 @@ void simple() {
     CHECK(result.address == "127.0.0.1" && result.url == server.url("/a?b=c"));
     CHECK(result.headers.find("X-Test: a\r\nX-Test: b\r\n") != std::string::npos);
     // nothing that was not asked for
-    CHECK(result.body == "GET /a?b=c HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(server.port) + "\r\n\r\n");
+    CHECK(result.body == "GET /a?b=c HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(server.port) + "\r\nAccept-Encoding: identity\r\n\r\n");
 }
 
 void control() {
@@ -138,10 +140,10 @@ void control() {
     Runtime runtime;
     const std::string port = std::to_string(server.port);
     HttpRequest request = to("http://game.example/x");
-    request.headers = {{"User-Agent", "Mozilla/5.0 (dream)"}, {"X-Empty", ""}};
+    request.headers = {{"User-Agent", "Mozilla/5.0 (dream)"}, {"X-Empty", ""}, {"Range", "bytes=0-"}};
     request.connect = {"game.example:80:127.0.0.1:" + port};
     Result result = get(runtime, std::move(request));
-    CHECK(result.body == "GET /x HTTP/1.1\r\nHost: game.example\r\nUser-Agent: Mozilla/5.0 (dream)\r\nX-Empty:\r\n\r\n");
+    CHECK(result.body == "GET /x HTTP/1.1\r\nHost: game.example\r\nUser-Agent: Mozilla/5.0 (dream)\r\nX-Empty:\r\nRange: bytes=0-\r\n\r\n");
     CHECK(result.address == "127.0.0.1");
 
     // the name was pinned for that request only
@@ -149,8 +151,8 @@ void control() {
     CHECK(result.status == 0 && !result.error.empty());
 
     request = to(server.url());
-    request.headers = {{"Host", "other.example"}};
-    CHECK(get(runtime, std::move(request)).body == "GET / HTTP/1.1\r\nHost: other.example\r\n\r\n");
+    request.headers = {{"Host", "other.example"}, {"accept-encoding", "br"}};
+    CHECK(get(runtime, std::move(request)).body == "GET / HTTP/1.1\r\nHost: other.example\r\naccept-encoding: br\r\n\r\n");
 }
 
 void methods() {
@@ -200,6 +202,52 @@ void redirects() {
         result = get(runtime, std::move(request));
         CHECK(!result.error.empty() && result.body.empty());
     }
+}
+
+void compressed() {
+    const std::string body(3000000, 'x');
+    codec::Job job;
+    job.data = body;
+    job.option = 6;
+    const codec::Result deflated = codec::process(job);
+    std::string packed("\x1f\x8b\x08\0\0\0\0\0\0\xff", 10);
+    packed += deflated.output;
+    for (const std::uint32_t value : {~checksum::Crc().update(32, 0x04C11DB7, true, 0xFFFFFFFF, body), static_cast<std::uint32_t>(body.size())}) {
+        for (int i = 0; i < 4; ++i) packed += static_cast<char>(value >> (i * 8));
+    }
+    std::string damaged = packed;
+    damaged[damaged.size() / 2] ^= 0x55;
+
+    Server server([&](const std::string &request) {
+        const bool wanted = request.find("\r\nAccept-Encoding: gzip, deflate\r\n") != std::string::npos;
+        if (request.find(" /raw ") != std::string::npos) CHECK(!wanted);
+        else CHECK(wanted);
+        if (request.find(" /plain ") != std::string::npos) return answer("plain");
+        if (request.find(" /empty ") != std::string::npos) return answer("", "200 OK", "Content-Encoding: gzip\r\n");
+        return answer(request.find(" /damaged ") != std::string::npos ? damaged : packed, "200 OK", "Content-Encoding: gzip\r\n");
+    });
+    Runtime runtime;
+    const auto ask = [&](const char *path) {
+        HttpRequest request = to(server.url(path));
+        if (std::strcmp(path, "/raw") != 0) request.headers.clear();
+        return request;
+    };
+    Result result = get(runtime, ask("/"));
+    CHECK(result.error.empty() && result.body == body);
+    CHECK(get(runtime, ask("/raw")).body == packed);
+    CHECK(get(runtime, ask("/plain")).body == "plain");
+    result = get(runtime, ask("/empty"));
+    CHECK(result.error.empty() && result.body.empty());
+    CHECK(!get(runtime, ask("/damaged")).error.empty());
+
+    // a small answer that gets large
+    HttpRequest request = ask("/");
+    request.max_size = body.size() - 1;
+    result = get(runtime, std::move(request));
+    CHECK(result.error.find("larger than") != std::string::npos && result.body.size() < body.size());
+    request = ask("/");
+    request.max_size = body.size();
+    CHECK(get(runtime, std::move(request)).body == body);
 }
 
 void refused_input() {
@@ -384,7 +432,7 @@ int fetch(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc > 2 && std::strcmp(argv[1], "--get") == 0) return fetch(argc, argv);
     const std::pair<const char *, void (*)()> tests[] = {
-        {"simple", simple}, {"control", control}, {"methods", methods}, {"redirects", redirects}, {"refused_input", refused_input},
+        {"simple", simple}, {"control", control}, {"methods", methods}, {"redirects", redirects}, {"compressed", compressed}, {"refused_input", refused_input},
         {"failing", failing}, {"large", large}, {"stream", stream}, {"many", many}, {"addresses", addresses},
         {"public_only", public_only}, {"shutdown", shutdown},
     };

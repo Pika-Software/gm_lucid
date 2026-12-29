@@ -8,11 +8,6 @@
 #include <system_error>
 #include <utility>
 
-#if !defined(_WIN32)
-#include <pthread.h>
-#include <signal.h>
-#endif
-
 namespace lucid {
 namespace {
 
@@ -109,22 +104,13 @@ Runtime::Runtime() : read_buffer_(64 * 1024) {
         return;
     }
 
-#if !defined(_WIN32)
-    // libuv writes without MSG_NOSIGNAL and the game does not ignore SIGPIPE: a peer that goes away would kill the process.
-    // The thread ( and the pool threads it starts ) inherits this mask, so signals also never interrupt the game's handlers here.
-    sigset_t all, previous;
-    sigfillset(&all);
-    pthread_sigmask(SIG_SETMASK, &all, &previous);
-#endif
+    // libuv writes without MSG_NOSIGNAL and the game does not ignore SIGPIPE: a peer that goes away would kill the process
     try {
-        thread_ = std::thread([this] { uv_run(&loop_, UV_RUN_DEFAULT); });
+        thread_ = quiet_thread([this] { uv_run(&loop_, UV_RUN_DEFAULT); });
         loop_ready_ = true;
     } catch (const std::system_error &failure) {
         error_ = std::string("event loop thread: ") + failure.what();
     }
-#if !defined(_WIN32)
-    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
-#endif
 
     if (!loop_ready_) {
         uv_close(reinterpret_cast<uv_handle_t *>(&wake_), nullptr);
@@ -134,6 +120,7 @@ Runtime::Runtime() : read_buffer_(64 * 1024) {
 }
 
 Runtime::~Runtime() {
+    workers_.reset();  // jobs emit events, the loop still has to be there
     if (!loop_ready_) return;
     post([this] { stop_loop(); });
     thread_.join();
@@ -186,7 +173,7 @@ std::optional<Event> Runtime::poll() {
             event_count_.store(events_.size(), std::memory_order_release);
         }
 
-        if (event.type == Event::Type::Close) {
+        if (event.type == Event::Type::Close || event.type == Event::Type::Result) {
             if (known_.erase(event.id) == 0) continue;
             return event;
         }
@@ -381,6 +368,31 @@ Id Runtime::request(HttpRequest request) {
     return id;
 }
 #endif
+
+Id Runtime::run(codec::Job job, std::string data, std::string extra) {
+    if (workers_ == nullptr) workers_ = std::make_unique<Workers>();
+    const Id id = next_id_++;
+    // std::function wants to copy, the strings are too large for that
+    struct Input {
+        codec::Job job;
+        std::string data, extra;
+    };
+    auto input = std::make_shared<Input>(Input{job, std::move(data), std::move(extra)});
+    workers_->run([this, id, input = std::move(input)](const Workers::Stop &stop) {
+        input->job.data = input->data;
+        input->job.extra = input->extra;
+        input->job.stop = &stop;
+        codec::Result result = codec::process(input->job);
+        Event event{Event::Type::Result};
+        event.id = id;
+        event.failed = !result.error.empty();
+        event.data = std::move(event.failed ? result.error : result.output);
+        event.consumed = result.consumed;
+        emit(std::move(event));
+    });
+    known_.emplace(id, Known{});
+    return id;
+}
 
 const Runtime::Known *Runtime::usable(Id id) const {
     const auto found = known_.find(id);

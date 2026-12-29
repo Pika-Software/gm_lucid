@@ -397,11 +397,13 @@ void Http::start(Id id, HttpRequest request, std::shared_ptr<Link> link) {
     }
 
     List headers;
-    bool has_type = false, has_accept = false, has_expect = false;
+    bool has_type = false, has_accept = false, has_expect = false, wants_raw = false;
     for (const auto &[name, value] : wanted.headers) {
         has_type = has_type || same_name(name, "Content-Type");
         has_accept = has_accept || same_name(name, "Accept");
         has_expect = has_expect || same_name(name, "Expect");
+        // a part of a compressed body can't be decoded
+        wants_raw = wants_raw || same_name(name, "Accept-Encoding") || same_name(name, "Range");
         const bool blank = value.find_first_not_of(" \t") == std::string::npos;
         headers.add(blank ? name + ";" : name + ": " + value);
     }
@@ -410,6 +412,7 @@ void Http::start(Id id, HttpRequest request, std::shared_ptr<Link> link) {
     if (!has_accept) headers.add("Accept:");
     if (!has_expect) headers.add("Expect:");
     set(CURLOPT_HTTPHEADER, headers.head);
+    if (!wants_raw) set(CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
 
     List connect;
     for (const std::string &rule : wanted.connect) connect.add(rule);

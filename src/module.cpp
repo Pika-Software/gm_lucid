@@ -1,6 +1,8 @@
+#include "core/checksum.hpp"
 #include "core/runtime.hpp"
 #include "lua/bind.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 #include <memory>
@@ -24,11 +26,17 @@ namespace {
 using namespace lua;
 
 // The protocol of the `lucid` table. Raise it when Dreamwork has to know about a change.
-constexpr int kVersion = 1;
+constexpr int kVersion = 2;
+
+// What the functions of one Lua state share.
+struct State {
+    Runtime runtime;
+    checksum::Crc crc;
+};
 
 // Leaked on purpose: a thread that still runs when the process exits without gmod13_close must not meet a destroyed map.
 auto &runtimes() {
-    static auto *map = new std::unordered_map<const void *, std::unique_ptr<Runtime>>;
+    static auto *map = new std::unordered_map<const void *, std::unique_ptr<State>>;
     return *map;
 }
 
@@ -42,7 +50,7 @@ std::mutex &runtimes_mutex() {
 
 // type, id, ... or nothing
 int poll(lua_State *L) {
-    const auto event = self<Runtime>(L).poll();
+    const auto event = self<State>(L).runtime.poll();
     if (!event) return 0;
 
     const auto begin = [&](std::string_view type) {
@@ -75,6 +83,13 @@ int poll(lua_State *L) {
         push(L, event->url);
         push(L, event->address);
         return 6;
+    case Event::Type::Result:
+        begin("result");
+        if (event->failed) lua_pushnil(L);
+        push(L, event->data);
+        if (event->failed) return 4;
+        lua_pushnumber(L, static_cast<double>(event->consumed));
+        return 4;
     case Event::Type::Close:
         begin("close");
         if (event->data.empty()) return 2;
@@ -82,6 +97,110 @@ int poll(lua_State *L) {
         return 3;
     }
     return 0;
+}
+
+// operation, data, extra?, option?, flags?, start?, limit?
+codec::Job check_job(lua_State *L) {
+    codec::Job job;
+    const auto operation = codec::find_operation(check_string(L, 1, "operation"));
+    if (!operation) throw Fault("unknown operation");
+    job.operation = *operation;
+    job.data = check_string(L, 2, "data");
+    if (!is_none(L, 3)) job.extra = check_string(L, 3, "extra");
+    if (!is_none(L, 4)) job.option = static_cast<std::uint32_t>(check_integer(L, 4, "option", 0, 4294967295.0));
+    if (!is_none(L, 5)) job.flags = static_cast<std::uint32_t>(check_integer(L, 5, "flags", 0, 4294967295.0));
+    if (!is_none(L, 6)) {
+        // one behind the end is an empty rest
+        const double start = check_number(L, 6, "start");
+        if (!(start >= 1) || start != std::floor(start)) throw Fault("start must be a positive integer");
+        job.data.remove_prefix(static_cast<std::size_t>(std::min(start - 1, static_cast<double>(job.data.size()))));
+    }
+    // strings of LuaJIT end at 2 GiB
+    if (!is_none(L, 7)) job.limit = static_cast<std::size_t>(check_integer(L, 7, "limit", 0, 2147483000));
+    return job;
+}
+
+int compress_process(lua_State *L) {
+    const codec::Result result = codec::process(check_job(L));
+    if (!result.error.empty()) {
+        lua_pushnil(L);
+        push(L, result.error);
+        return 2;
+    }
+    push(L, result.output);
+    lua_pushnumber(L, static_cast<double>(result.consumed));
+    return 2;
+}
+
+int compress_run(lua_State *L) {
+    const codec::Job job = check_job(L);
+    lua_pushnumber(L, self<State>(L).runtime.run(job, std::string(job.data), std::string(job.extra)));
+    return 1;
+}
+
+std::uint32_t check_uint32(lua_State *L, int index, const char *name) {
+    return static_cast<std::uint32_t>(check_integer(L, index, name, 0, 4294967295.0));
+}
+
+// data, value
+int checksum_adler32(lua_State *L) {
+    lua_pushnumber(L, checksum::adler32(check_uint32(L, 2, "value"), check_string(L, 1, "data")));
+    return 1;
+}
+
+// data, value, width, polynomial, reflected
+int checksum_crc(lua_State *L) {
+    const std::string_view data = check_string(L, 1, "data");
+    // the bit library of Lua makes signed integers
+    const double value = check_integer(L, 2, "value", -2147483648.0, 4294967295.0);
+    const auto width = static_cast<unsigned>(check_integer(L, 3, "width", 8, 32));
+    if (width != 8 && width != 16 && width != 32) throw Fault("width must be 8, 16 or 32");
+    const std::uint32_t mask = 0xFFFFFFFFu >> (32 - width);
+    const auto start = static_cast<std::uint32_t>(static_cast<std::int64_t>(value)) & mask;
+    const std::uint32_t polynomial = check_uint32(L, 4, "polynomial") & mask;
+    lua_pushnumber(L, self<State>(L).crc.update(width, polynomial, lua_toboolean(L, 5) != 0, start, data));
+    return 1;
+}
+
+checksum::Fletcher check_fletcher(lua_State *L) { return {check_uint32(L, 2, "a"), check_uint32(L, 3, "b")}; }
+
+// data, a, b -> a, b
+int checksum_fletcher16(lua_State *L) {
+    checksum::Fletcher state = check_fletcher(L);
+    checksum::fletcher16(state, check_string(L, 1, "data"));
+    lua_pushnumber(L, state.a);
+    lua_pushnumber(L, state.b);
+    return 2;
+}
+
+// data, a, b, pending? -> a, b, pending?
+int checksum_fletcher32(lua_State *L) {
+    checksum::Fletcher state = check_fletcher(L);
+    if (!is_none(L, 4)) state.pending = static_cast<std::uint8_t>(check_integer(L, 4, "pending", 0, 255));
+    checksum::fletcher32(state, check_string(L, 1, "data"));
+    lua_pushnumber(L, state.a);
+    lua_pushnumber(L, state.b);
+    if (!state.pending) return 2;
+    lua_pushnumber(L, *state.pending);
+    return 3;
+}
+
+// data, 128 bits?, hex?, low and high half of the seed?
+int checksum_xxh3(lua_State *L) {
+    const std::string_view data = check_string(L, 1, "data");
+    const std::uint64_t low = is_none(L, 4) ? 0 : check_uint32(L, 4, "seed"), high = is_none(L, 5) ? 0 : check_uint32(L, 5, "seed");
+    const std::string digest = checksum::xxh3(data, lua_toboolean(L, 2) != 0, high << 32 | low);
+    if (lua_toboolean(L, 3) == 0) {
+        push(L, digest);
+        return 1;
+    }
+    std::string hex;
+    for (const char byte : digest) {
+        hex += "0123456789abcdef"[static_cast<unsigned char>(byte) >> 4];
+        hex += "0123456789abcdef"[byte & 15];
+    }
+    push(L, hex);
+    return 1;
 }
 
 #if !defined(LUCID_CLIENT)
@@ -93,7 +212,7 @@ int tcp_listen(lua_State *L) {
     options.host = check_string(L, 1, "host");
     options.port = static_cast<int>(check_integer(L, 2, "port", 0, 65535));
     if (!is_none(L, 3)) options.limit = static_cast<std::size_t>(check_integer(L, 3, "limit", 1, 65535));
-    const ListenResult result = self<Runtime>(L).listen(std::move(options));
+    const ListenResult result = self<State>(L).runtime.listen(std::move(options));
     if (result.id == 0) {
         lua_pushnil(L);
         push(L, result.error);
@@ -109,23 +228,23 @@ int tcp_connect(lua_State *L) {
     const int port = static_cast<int>(check_integer(L, 2, "port", 1, 65535));
     const double timeout = is_none(L, 3) ? 30.0 : check_number(L, 3, "timeout");
     if (!(timeout > 0 && timeout <= 3600)) throw Fault("timeout must be from 0 to 3600 seconds");
-    lua_pushnumber(L, self<Runtime>(L).connect(std::move(host), port, static_cast<std::uint64_t>(timeout * 1000) + 1));
+    lua_pushnumber(L, self<State>(L).runtime.connect(std::move(host), port, static_cast<std::uint64_t>(timeout * 1000) + 1));
     return 1;
 }
 
 int tcp_send(lua_State *L) {
     const Id id = check_id(L);
-    lua_pushboolean(L, self<Runtime>(L).send(id, std::string(check_string(L, 2, "data"))));
+    lua_pushboolean(L, self<State>(L).runtime.send(id, std::string(check_string(L, 2, "data"))));
     return 1;
 }
 
 int tcp_close(lua_State *L) {
-    lua_pushboolean(L, self<Runtime>(L).close(check_id(L), false));
+    lua_pushboolean(L, self<State>(L).runtime.close(check_id(L), false));
     return 1;
 }
 
 int tcp_abort(lua_State *L) {
-    lua_pushboolean(L, self<Runtime>(L).close(check_id(L), true));
+    lua_pushboolean(L, self<State>(L).runtime.close(check_id(L), true));
     return 1;
 }
 
@@ -184,12 +303,12 @@ int http_request(lua_State *L) {
         }
     });
 
-    lua_pushnumber(L, self<Runtime>(L).request(std::move(request)));
+    lua_pushnumber(L, self<State>(L).runtime.request(std::move(request)));
     return 1;
 }
 
 int tcp_unsent(lua_State *L) {
-    const auto size = self<Runtime>(L).unsent(check_id(L));
+    const auto size = self<State>(L).runtime.unsent(check_id(L));
     if (!size) return 0;
     lua_pushnumber(L, static_cast<double>(*size));
     return 1;
@@ -197,27 +316,40 @@ int tcp_unsent(lua_State *L) {
 
 #endif
 
-void push_library(lua_State *L, Runtime *runtime) {
-    lua_createtable(L, 0, 5);
+void push_library(lua_State *L, State *state) {
+    lua_createtable(L, 0, 7);
     lua_pushnumber(L, kVersion);
     lua_setfield(L, -2, "version");
-    set_function<poll>(L, "poll", runtime);
+    set_function<poll>(L, "poll", state);
+
+    lua_createtable(L, 0, 2);
+    set_function<compress_process>(L, "process", state);
+    set_function<compress_run>(L, "run", state);
+    lua_setfield(L, -2, "compress");
+
+    lua_createtable(L, 0, 5);
+    set_function<checksum_adler32>(L, "adler32", state);
+    set_function<checksum_crc>(L, "crc", state);
+    set_function<checksum_fletcher16>(L, "fletcher16", state);
+    set_function<checksum_fletcher32>(L, "fletcher32", state);
+    set_function<checksum_xxh3>(L, "xxh3", state);
+    lua_setfield(L, -2, "checksum");
 
 #if !defined(LUCID_CLIENT)
     // Any server can run Lua on a client. Raw sockets there would open the player's home network to it, so the client
     // module is built without them ( and without HTTP ): no setting and no Lua code can bring them back.
     lua_createtable(L, 0, 6);
-    set_function<tcp_listen>(L, "listen", runtime);
-    set_function<tcp_connect>(L, "connect", runtime);
-    set_function<tcp_send>(L, "send", runtime);
-    set_function<tcp_close>(L, "close", runtime);
-    set_function<tcp_abort>(L, "abort", runtime);
-    set_function<tcp_unsent>(L, "unsent", runtime);
+    set_function<tcp_listen>(L, "listen", state);
+    set_function<tcp_connect>(L, "connect", state);
+    set_function<tcp_send>(L, "send", state);
+    set_function<tcp_close>(L, "close", state);
+    set_function<tcp_abort>(L, "abort", state);
+    set_function<tcp_unsent>(L, "unsent", state);
     lua_setfield(L, -2, "tcp");
 
     lua_createtable(L, 0, 2);
-    set_function<http_request>(L, "request", runtime);
-    set_function<tcp_abort>(L, "cancel", runtime);
+    set_function<http_request>(L, "request", state);
+    set_function<tcp_abort>(L, "cancel", state);
     lua_setfield(L, -2, "http");
 #endif
 
@@ -228,15 +360,15 @@ void push_library(lua_State *L, Runtime *runtime) {
 }
 
 int open(lua_State *L) {
-    Runtime *pointer = nullptr;
+    State *pointer = nullptr;
     {
         std::lock_guard<std::mutex> lock(runtimes_mutex());
         // `require` runs this every time, functions of the first call still use the first runtime
-        std::unique_ptr<Runtime> &slot = runtimes()[state_key(L)];
+        std::unique_ptr<State> &slot = runtimes()[state_key(L)];
         if (slot == nullptr) {
-            auto runtime = std::make_unique<Runtime>();
-            if (!runtime->error().empty()) throw Fault("lucid: " + runtime->error());
-            slot = std::move(runtime);
+            auto state = std::make_unique<State>();
+            if (!state->runtime.error().empty()) throw Fault("lucid: " + state->runtime.error());
+            slot = std::move(state);
         }
         pointer = slot.get();
     }
@@ -258,13 +390,13 @@ LUCID_EXPORT int gmod13_open(lua_State *L) {
 }
 
 LUCID_EXPORT int gmod13_close(lua_State *L) {
-    std::unique_ptr<lucid::Runtime> runtime;
+    std::unique_ptr<lucid::State> state;
     {
         std::lock_guard<std::mutex> lock(lucid::runtimes_mutex());
         if (!lucid::lua::load().empty()) return 0;
         const auto found = lucid::runtimes().find(lucid::state_key(L));
         if (found == lucid::runtimes().end()) return 0;
-        runtime = std::move(found->second);
+        state = std::move(found->second);
         lucid::runtimes().erase(found);
     }
     return 0;

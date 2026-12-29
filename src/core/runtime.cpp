@@ -501,31 +501,42 @@ Id Runtime::run_shader(std::string_view request) {
 }
 
 #if defined(LUCID_FILES)
-void Runtime::set_root(std::string root, bool everywhere) {
+void Runtime::set_root(std::string root, files::Scope scope) {
     root_ = std::move(root);
-    everywhere_ = everywhere;
-    files_ = std::make_unique<files::Files>(root_, everywhere);
+    scope_ = scope;
+    files_ = std::make_unique<files::Files>(root_, scope);
 }
 
 files::Reply Runtime::file(const files::Request &request) { return files_->run(request, files_->enter(request)); }
 
 Id Runtime::start_file(files::Request request) {
+    // These threads can't wait for poll() like the others: the Lua thread itself waits for them if it wants the same file.
+    // So what a read will bring is counted before.
+    std::size_t input = request.data.size();
+    if (request.operation == files::Operation::Read && limits_.memory != Limits{}.memory) input += files_->expected(request);
+    if (!fits(input)) return 0;
+    const std::size_t size = input + kJobSize;
     if (file_workers_ == nullptr) file_workers_ = std::make_unique<Workers>(2, true);
     const Id id = next_id_++;
     const auto turn = files_->enter(request);
     const auto shared = std::make_shared<files::Request>(std::move(request));
+    waiting_ += size;
     try {
-        file_workers_->run([this, id, turn, shared](const Workers::Stop &stop) {
+        file_workers_->run([this, id, turn, size, shared](const Workers::Stop &stop) {
             files::Reply reply = files_->run(*shared, turn, &stop);
             Event event{Event::Type::Result};
             event.id = id;
             event.failed = !reply.error.empty();
             event.data = std::move(event.failed ? reply.error : reply.data);
             event.consumed = static_cast<std::size_t>(reply.size);
+            event.held = event.data.size() + kJobSize;
+            results_ += event.held;
+            waiting_ -= size;
             emit(std::move(event));
         });
     } catch (...) {
         files_->give_up(turn);
+        waiting_ -= size;
         throw;
     }
     known_.emplace(id, Known{});

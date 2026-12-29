@@ -241,9 +241,15 @@ int checksum_xxh3(lua_State *L) {
     return 1;
 }
 
-#if !defined(LUCID_CLIENT)
-
 Id check_id(lua_State *L) { return static_cast<Id>(check_integer(L, 1, "id", 1, 4294967295.0)); }
+
+// of everything with an id
+int tcp_abort(lua_State *L) {
+    lua_pushboolean(L, self<State>(L).runtime.close(check_id(L), true));
+    return 1;
+}
+
+#if !defined(LUCID_CLIENT)
 
 int tcp_listen(lua_State *L) {
     ListenOptions options;
@@ -278,11 +284,6 @@ int tcp_send(lua_State *L) {
 
 int tcp_close(lua_State *L) {
     lua_pushboolean(L, self<State>(L).runtime.close(check_id(L), false));
-    return 1;
-}
-
-int tcp_abort(lua_State *L) {
-    lua_pushboolean(L, self<State>(L).runtime.close(check_id(L), true));
     return 1;
 }
 
@@ -404,6 +405,8 @@ int tcp_unsent(lua_State *L) {
     return 1;
 }
 
+#endif
+
 // operation, path, data or target?, offset?, length?
 files::Request check_file(lua_State *L) {
     using files::Operation;
@@ -465,8 +468,7 @@ int fs_process(lua_State *L) {
 int fs_run(lua_State *L) {
     files::Request request = check_file(L);
     if (request.operation == files::Operation::Stat || request.operation == files::Operation::List) throw Fault("only process can do this");
-    lua_pushnumber(L, self<State>(L).runtime.start_file(std::move(request)));
-    return 1;
+    return push_job(L, self<State>(L).runtime.start_file(std::move(request)));
 }
 
 // folders
@@ -483,8 +485,6 @@ int fs_watch(lua_State *L) {
     lua_pushnumber(L, self<State>(L).runtime.watch(folders));
     return 1;
 }
-
-#endif
 
 void push_list(lua_State *L, const std::vector<std::string> &list) {
     lua_createtable(L, static_cast<int>(list.size()), 0);
@@ -575,11 +575,12 @@ void push_library(lua_State *L, State *state) {
     set_function<tcp_abort>(L, "abort", state);
     set_function<tcp_unsent>(L, "unsent", state);
     lua_setfield(L, -2, "ws");
+#endif
 
     // only if the module is in a game
     if (state->runtime.has_files()) {
         lua_createtable(L, 0, 5);
-        lua_pushboolean(L, state->runtime.writes_everywhere());
+        lua_pushboolean(L, state->runtime.scope() == files::Scope::Everything);
         lua_setfield(L, -2, "everywhere");
         set_function<fs_process>(L, "process", state);
         set_function<fs_run>(L, "run", state);
@@ -587,7 +588,6 @@ void push_library(lua_State *L, State *state) {
         set_function<tcp_abort>(L, "unwatch", state);
         lua_setfield(L, -2, "fs");
     }
-#endif
 
 #if defined(LUCID_BENCH)
     push_bench(L);
@@ -605,8 +605,6 @@ bool global_is_true(lua_State *L, const char *name) {
 #endif
 
 int open(lua_State *L) {
-    // the switch of the player, `lucid` stays nil and Dreamwork uses what it has without it
-    if (system::has_option("-nolucid")) return 0;
 #if !defined(LUCID_CLIENT)
     // somebody renamed the file: sockets and files are nothing for a server that a player joined
     if (global_is_true(L, "CLIENT") && !global_is_true(L, "MENU_DLL")) throw Fault("lucid: this is the module for servers and the menu, clients need gmcl_lucid");
@@ -621,9 +619,12 @@ int open(lua_State *L) {
             if (!state->runtime.error().empty()) throw Fault("lucid: " + state->runtime.error());
 #if defined(LUCID_CLIENT)
             if (!system::has_option("-lucid_dev")) state->runtime.set_limits(kClientLimits);
+            // what a server may not see in the game folder stays unseen
+            const files::Scope scope = files::Scope::OnlyData;
 #else
-            if (std::string root = files::game_folder(); !root.empty()) state->runtime.set_root(std::move(root), is_menu(L));
+            const files::Scope scope = is_menu(L) ? files::Scope::Everything : files::Scope::WriteData;
 #endif
+            if (std::string root = files::game_folder(); !root.empty()) state->runtime.set_root(std::move(root), scope);
             slot = std::move(state);
         }
         pointer = slot.get();

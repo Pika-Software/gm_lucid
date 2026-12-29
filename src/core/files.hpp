@@ -50,8 +50,15 @@ struct Reply {
 
 // Returns the error for a path that is not allowed, or nothing. Looks only at the text.
 std::string check_path(std::string_view path);
-// Only data/ can be changed, or with `everywhere` the whole game folder. Never programs.
-std::string check_write(std::string_view path, bool everywhere = false);
+
+enum class Scope : std::uint8_t {
+    OnlyData,    // a client: nothing outside of data/ can be read or changed
+    WriteData,   // a server: everything can be read, data/ can be changed
+    Everything,  // the main menu
+};
+std::string check_read(std::string_view path, Scope scope);
+// Never programs.
+std::string check_write(std::string_view path, Scope scope = Scope::WriteData);
 
 // Files of ours that are not complete yet, nobody should hear of them.
 bool is_temporary(std::string_view name);
@@ -61,10 +68,13 @@ public:
     // The most that one read returns: strings of LuaJIT end at 2 GiB.
     static constexpr std::uint64_t kMaxRead = 1024 * 1024 * 1024;
 
-    explicit Files(std::string root, bool everywhere = false) : root_(std::move(root)), everywhere_(everywhere) {}
+    explicit Files(std::string root, Scope scope = Scope::WriteData) : root_(std::move(root)), scope_(scope) {}
 
     // The full path of something that exists.
     std::optional<std::string> find(std::string_view path) const;
+
+    // How much a read would return if it ran now.
+    std::size_t expected(const Request &request) const;
 
     // The place of an operation in the order of all operations. Taken by the thread that wants it, given to run().
     using Turn = std::uint64_t;
@@ -92,7 +102,7 @@ private:
     void append(const Request &request, Reply &reply) const;
 
     const std::string root_;  // ends with a slash
-    const bool everywhere_;
+    const Scope scope_;
     std::mutex mutex_;
     std::condition_variable left_;
     std::list<Waiting> waiting_;

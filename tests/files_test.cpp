@@ -118,7 +118,7 @@ void test_paths() {
 // The main menu
 void test_everywhere() {
     Game game;
-    game.runtime.set_root(game.root.generic_string() + "/", true);
+    game.runtime.set_root(game.root.generic_string() + "/", files::Scope::Everything);
     game.put("lua/menu/a.lua", "old");
     CHECK(game.error(Operation::Write, "lua/menu/a.lua", "new").empty() && game.get("lua/menu/a.lua") == "new");
     CHECK(game.error(Operation::Write, "Top.txt", "1").empty() && game.get("top.txt") == "1");
@@ -131,6 +131,42 @@ void test_everywhere() {
         CHECK(!game.error(Operation::Rename, "lua/menu/a.lua", path).empty());
     }
     CHECK(fs::exists(game.root / "lua/menu/a.lua") && !fs::exists(game.top / "x"));
+}
+
+// A client
+void test_only_data() {
+    Game game;
+    Limits limits;
+    limits.memory = 4 * 1024 * 1024;
+    game.runtime.set_limits(limits);
+    game.runtime.set_root(game.root.generic_string() + "/", files::Scope::OnlyData);
+    game.put("cfg/server.cfg", "secret");
+    CHECK(game.error(Operation::Write, "data/a.txt", "1").empty() && game.run(Operation::Read, "DATA/a.txt").data == "1");
+    CHECK(game.run(Operation::List, "data").error.empty());
+    for (const char *path : {"", "cfg", "cfg/server.cfg", "data/../cfg/server.cfg", "database/x", "lua"}) {
+        for (const Operation operation : {Operation::Read, Operation::Stat, Operation::List, Operation::Write, Operation::RemoveAll}) {
+            CHECK(!game.error(operation, path).empty());
+        }
+    }
+    // reads count before they are done
+    game.put("data/large.bin", std::string(1024 * 1024, 'x'));
+    int taken = 0;
+    for (int i = 0; i < 100; ++i) {
+        files::Request request;
+        request.operation = Operation::Read;
+        request.path = "data/large.bin";
+        if (game.runtime.start_file(request) != 0) ++taken;
+    }
+    CHECK(taken >= 3 && taken <= 4);
+    // the same file at once, nobody polled yet
+    CHECK(game.run(Operation::Read, "data/large.bin").data.size() == 1024 * 1024);
+    for (int left = taken; left != 0;) {
+        const auto event = game.runtime.poll();
+        if (!event) continue;
+        CHECK(!event->failed && event->data.size() == 1024 * 1024);
+        --left;
+    }
+    CHECK(game.runtime.start_file({}) != 0);
 }
 
 void test_basic() {
@@ -355,7 +391,7 @@ void test_watch_own() {
 }
 
 const std::pair<const char *, void (*)()> kTests[] = {
-    {"paths", test_paths}, {"everywhere", test_everywhere}, {"basic", test_basic}, {"case", test_case},   {"links", test_links},
+    {"paths", test_paths}, {"everywhere", test_everywhere}, {"only_data", test_only_data}, {"basic", test_basic}, {"case", test_case},   {"links", test_links},
     {"order", test_order}, {"complete", test_complete}, {"watch", test_watch}, {"watch_own", test_watch_own},
 };
 

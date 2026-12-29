@@ -224,7 +224,7 @@ void hardware() {
     for (const std::string &name : found.instructions) std::printf(" %s", name.c_str());
     std::printf("\n");
     for (const std::string &name : found.graphics) std::printf("  %s\n", name.c_str());
-    CHECK(!system::has_option("-nolucid") && !system::has_option(""));
+    CHECK(!system::has_option("-lucid_dev") && !system::has_option(""));
 }
 
 }  // namespace

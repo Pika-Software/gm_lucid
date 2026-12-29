@@ -73,16 +73,13 @@ Builds with a Nix compiler need `patchelf --remove-rpath` before they are used o
 
 ## Clients
 
-Every server that a player joins can run Lua, so the client is a build of its own without files, sockets and HTTP. What it has is limited in C++, Lua can't change it:
+Every server that a player joins can run Lua, so the client is a build of its own without sockets and HTTP. Its files are the ones in `data/`: nothing else can be read or changed, programs can't be written, there is no limit for the size. What it has is limited in C++, Lua can't change it:
 
 - one job decodes at most 512 MiB, whatever `limit` asks for
 - jobs that wait and results that nobody polled take at most 1 GiB, then `run` and `compile` return nothing until some are polled
 - the LZMA encoder uses dictionaries up to 64 MiB
 
-Launch options of the game, read from the command line of the process:
-
-- `-nolucid` turns the module off everywhere, `lucid` stays `nil`
-- `-lucid_dev` takes the limits of the client away, for developers. `lucid.limited` tells whether they apply.
+The launch option `-lucid_dev` takes these limits away, for developers. It is read from the command line of the process. `lucid.limited` tells whether they apply.
 
 The module for servers and the menu refuses to start in a client. `lucid.registry()` returns the registry of Lua, in every realm. `lucid.hardware()` tells the models of processor and graphics cards, the instructions, threads and the size of the memory, nothing that identifies a computer.
 

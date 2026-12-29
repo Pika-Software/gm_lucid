@@ -154,12 +154,12 @@ public:
 #if defined(LUCID_FILES)
     // Nothing if the module is not in a game.
     bool has_files() const { return !root_.empty(); }
-    // Before anything else. `everywhere`: not only data/ can be changed.
-    void set_root(std::string root, bool everywhere = false);
-    bool writes_everywhere() const { return everywhere_; }
+    // Before anything else.
+    void set_root(std::string root, files::Scope scope = files::Scope::WriteData);
+    files::Scope scope() const { return scope_; }
     // Right now, after what was started before on the same files.
     files::Reply file(const files::Request &request);
-    // On another thread, answered by one Result event.
+    // On another thread, answered by one Result event. 0 like run().
     Id start_file(files::Request request);
     // Paths like the ones of files, those that do not exist are skipped. `close` ends it.
     Id watch(const std::vector<std::string> &folders);
@@ -231,7 +231,7 @@ private:
     std::unique_ptr<Watches> watches_;
     // Lua thread
     std::string root_;
-    bool everywhere_ = false;
+    files::Scope scope_ = files::Scope::WriteData;
     std::unique_ptr<files::Files> files_;
     std::unique_ptr<Workers> file_workers_;  // own ones: a slow disk may not hold up compression
 #endif

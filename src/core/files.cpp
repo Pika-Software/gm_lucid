@@ -183,11 +183,17 @@ std::string check_path(std::string_view path) {
     return {};
 }
 
-std::string check_write(std::string_view path, bool everywhere) {
+std::string check_read(std::string_view path, Scope scope) {
+    if (std::string error = check_path(path); !error.empty()) return error;
+    if (scope == Scope::OnlyData && !same_text(path.substr(0, path.find('/')), "data")) return "only files in data/ can be read";
+    return {};
+}
+
+std::string check_write(std::string_view path, Scope scope) {
     if (std::string error = check_path(path); !error.empty()) return error;
     const std::vector<std::string_view> parts = parts_of(path);
     if (parts.empty()) return "the game folder itself can't be changed";
-    if (!everywhere && (parts.size() < 2 || !same_text(parts[0], "data"))) return "only files in data/ can be changed";
+    if (scope != Scope::Everything && (parts.size() < 2 || !same_text(parts[0], "data"))) return "only files in data/ can be changed";
     for (const std::string_view part : parts) {
         if (is_temporary(part)) return "the name is reserved";
     }
@@ -263,6 +269,14 @@ void Files::leave(Turn turn) {
     left_.notify_all();
 }
 
+std::size_t Files::expected(const Request &request) const {
+    uv_stat_t stat;
+    if (!check_read(request.path, scope_).empty()) return 0;
+    const auto path = find(request.path);
+    if (!path || stat_of(*path, stat) != 0 || stat.st_size <= request.offset) return 0;
+    return static_cast<std::size_t>(std::min<std::uint64_t>(stat.st_size - request.offset, request.length));
+}
+
 Reply Files::run(const Request &request, Turn turn, const Workers::Stop *stop) noexcept {
     struct Leave {
         Files *files;
@@ -273,8 +287,8 @@ Reply Files::run(const Request &request, Turn turn, const Workers::Stop *stop) n
     try {
         wait_for(turn);
         const bool looks = request.operation == Operation::Read || request.operation == Operation::Stat || request.operation == Operation::List;
-        reply.error = looks ? check_path(request.path) : check_write(request.path, everywhere_);
-        if (reply.error.empty() && request.operation == Operation::Rename) reply.error = check_write(request.target, everywhere_);
+        reply.error = looks ? check_read(request.path, scope_) : check_write(request.path, scope_);
+        if (reply.error.empty() && request.operation == Operation::Rename) reply.error = check_write(request.target, scope_);
         if (reply.error.empty()) process(request, stop, reply);
     } catch (const std::exception &) {
         reply = Reply{};

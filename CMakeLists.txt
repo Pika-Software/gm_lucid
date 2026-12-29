@@ -78,7 +78,9 @@ add_library(lucid_core STATIC src/core/runtime.cpp src/core/threads.cpp src/core
     src/core/websocket.cpp src/core/files.cpp src/core/watch.cpp src/core/text.cpp)
 target_compile_definitions(lucid_core PUBLIC LUCID_HTTP LUCID_FILES)
 target_link_libraries(lucid_core PUBLIC uv_a lucid_codec PRIVATE libcurl_static ZLIB::ZLIB lucid_options)
-add_library(lucid_core_client STATIC src/core/runtime.cpp src/core/threads.cpp src/core/system.cpp src/core/shader.cpp src/core/module_folder.cpp)
+add_library(lucid_core_client STATIC src/core/runtime.cpp src/core/threads.cpp src/core/system.cpp src/core/shader.cpp src/core/module_folder.cpp
+    src/core/files.cpp src/core/watch.cpp src/core/text.cpp)
+target_compile_definitions(lucid_core_client PUBLIC LUCID_FILES)
 target_link_libraries(lucid_core_client PUBLIC uv_a lucid_codec PRIVATE lucid_options)
 
 foreach(core lucid_core lucid_core_client)

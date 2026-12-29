@@ -35,6 +35,24 @@ endif()
 option(LUCID_TESTS "Build the tests of the core" ON)
 option(LUCID_BENCH "Add `lucid.bench`, experiments that are not part of a release" OFF)
 
+option(LUCID_FUZZ "Build the fuzzers, needs clang" OFF)
+
+# Data of any server gets here. For the libraries too, so before they are added.
+if(MSVC)
+    add_compile_options(/guard:cf)
+    add_link_options(/guard:cf)
+else()
+    add_compile_options(-fstack-protector-strong)
+    if(UNIX AND NOT APPLE)
+        add_compile_options(-fstack-clash-protection -fcf-protection)
+        add_link_options(-Wl,-z,relro,-z,now,-z,noexecstack)
+    endif()
+    # the sanitizers check the same and more, the header of glibc wants optimizations
+    if(CMAKE_BUILD_TYPE STREQUAL "Release")
+        add_compile_options(-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
+    endif()
+endif()
+
 include(FetchContent)
 set(LIBUV_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -56,11 +74,11 @@ endif()
 add_library(lucid_codec STATIC src/core/codec.cpp src/core/lzw.cpp src/core/checksum.cpp)
 target_link_libraries(lucid_codec PRIVATE ZLIB::ZLIB liblzma lucid_lz4 lucid_xxhash lucid_options)
 
-add_library(lucid_core STATIC src/core/runtime.cpp src/core/threads.cpp src/core/shader.cpp src/core/module_folder.cpp src/core/http.cpp
+add_library(lucid_core STATIC src/core/runtime.cpp src/core/threads.cpp src/core/system.cpp src/core/shader.cpp src/core/module_folder.cpp src/core/http.cpp
     src/core/websocket.cpp src/core/files.cpp src/core/watch.cpp src/core/text.cpp)
 target_compile_definitions(lucid_core PUBLIC LUCID_HTTP LUCID_FILES)
 target_link_libraries(lucid_core PUBLIC uv_a lucid_codec PRIVATE libcurl_static ZLIB::ZLIB lucid_options)
-add_library(lucid_core_client STATIC src/core/runtime.cpp src/core/threads.cpp src/core/shader.cpp src/core/module_folder.cpp)
+add_library(lucid_core_client STATIC src/core/runtime.cpp src/core/threads.cpp src/core/system.cpp src/core/shader.cpp src/core/module_folder.cpp)
 target_link_libraries(lucid_core_client PUBLIC uv_a lucid_codec PRIVATE lucid_options)
 
 foreach(core lucid_core lucid_core_client)
@@ -91,6 +109,12 @@ endfunction()
 
 lucid_module(lucid_server gmsv_lucid lucid_core)
 lucid_module(lucid_client gmcl_lucid lucid_core_client LUCID_CLIENT)
+
+if(LUCID_FUZZ)
+    add_executable(codec_fuzz tests/codec_fuzz.cpp)
+    target_link_libraries(codec_fuzz PRIVATE lucid_codec lucid_options)
+    target_link_options(codec_fuzz PRIVATE -fsanitize=fuzzer)
+endif()
 
 if(LUCID_TESTS)
     enable_testing()

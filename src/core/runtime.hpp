@@ -49,6 +49,7 @@ struct Event {
     bool failed = false;         // Result
     std::size_t consumed = 0;    // Result of codec
     std::optional<std::string> messages{};  // Result of a shader that compiled
+    std::size_t held = 0;        // Result of a job: its share of Limits::memory
     bool binary = false;         // Message
 
     // what it adds to Link::unread, also empty messages take memory
@@ -96,6 +97,13 @@ struct ListenResult {
     std::string error;
 };
 
+// For a client: any server can run Lua there. The defaults are no limits.
+struct Limits {
+    std::size_t output = static_cast<std::size_t>(-1);  // the most that one job may decode, whatever Lua asks for
+    std::size_t memory = static_cast<std::size_t>(-1);  // jobs that wait and results that nobody polled yet
+    std::uint32_t dictionary = static_cast<std::uint32_t>(-1);  // of the LZMA encoder, it takes 11 times as much memory
+};
+
 class Http;
 class Watches;
 
@@ -112,6 +120,10 @@ public:
     // Everything below is called by the thread of the Lua state only.
 
     const std::string &error() const { return error_; }
+
+    // Before anything else.
+    void set_limits(const Limits &limits) { limits_ = limits; }
+    const Limits &limits() const { return limits_; }
 
     ListenResult listen(ListenOptions options);
     Id connect(std::string host, int port, std::uint64_t timeout_ms);
@@ -135,9 +147,9 @@ public:
 #endif
 
     // Runs the job on another thread, answered by one Result event. The views of `job` are not used, but the strings.
-    // Throws std::system_error if there is no thread.
-    Id run(codec::Job job, std::string data, std::string extra);
-    Id run_shader(std::string request);
+    // Throws std::system_error if there is no thread. 0 if Limits::memory is used up: poll, then try again.
+    Id run(codec::Job job, std::string_view data, std::string_view extra);
+    Id run_shader(std::string_view request);
 
 #if defined(LUCID_FILES)
     // Nothing if the module is not in a game.
@@ -168,8 +180,10 @@ private:
     using Task = std::function<void()>;
 
     const Known *usable(Id id) const;
+    // Whether there is room for a job with this input.
+    bool fits(std::size_t input) const;
     // `body` fills the Result event.
-    Id start(std::function<void(Event &event, const Workers::Stop &stop)> body);
+    Id start(std::size_t input, std::function<void(Event &event, const Workers::Stop &stop)> body);
     void post(Task task);
     void emit(Event event);
     void run_tasks();
@@ -192,6 +206,9 @@ private:
     bool loop_ready_ = false;
     std::string error_;
     std::atomic<Id> next_id_{1};
+    Limits limits_;
+    std::atomic<std::size_t> waiting_{0};  // Limits::memory: input of jobs that are not done
+    std::atomic<std::size_t> results_{0};  // and output that was not polled
 
     std::mutex tasks_mutex_;
     std::vector<Task> tasks_;

@@ -6,6 +6,7 @@
 #include "http.hpp"
 #endif
 
+#include <chrono>
 #include <future>
 #include <system_error>
 #include <utility>
@@ -182,6 +183,7 @@ std::optional<Event> Runtime::poll() {
         }
 
         if (event.type == Event::Type::Close || event.type == Event::Type::Result) {
+            results_ -= event.held;
             if (known_.erase(event.id) == 0) continue;
             return event;
         }
@@ -435,27 +437,49 @@ bool Runtime::close_socket(Id id, int code, std::string reason) {
 }
 #endif
 
-Id Runtime::start(std::function<void(Event &event, const Workers::Stop &stop)> body) {
+// also a job without any data costs something
+constexpr std::size_t kJobSize = 16 * 1024;
+
+bool Runtime::fits(std::size_t input) const {
+    const std::size_t used = waiting_.load() + results_.load();
+    // one job is always possible, else a large one would wait forever
+    return used == 0 || (used < limits_.memory && input + kJobSize <= limits_.memory - used);
+}
+
+Id Runtime::start(std::size_t input, std::function<void(Event &event, const Workers::Stop &stop)> body) {
     if (workers_ == nullptr) workers_ = std::make_unique<Workers>();
     const Id id = next_id_++;
-    workers_->run([this, id, body = std::move(body)](const Workers::Stop &stop) {
-        Event event{Event::Type::Result};
-        event.id = id;
-        body(event, stop);
-        emit(std::move(event));
-    });
+    const std::size_t size = input + kJobSize;
+    waiting_ += size;
+    try {
+        workers_->run([this, id, size, body = std::move(body)](const Workers::Stop &stop) {
+            // small input can have a large output: wait until Lua took what is there
+            while (results_.load() >= limits_.memory && !stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Event event{Event::Type::Result};
+            event.id = id;
+            body(event, stop);
+            event.held = event.data.size() + kJobSize;
+            results_ += event.held;
+            waiting_ -= size;
+            emit(std::move(event));
+        });
+    } catch (...) {
+        waiting_ -= size;
+        throw;
+    }
     known_.emplace(id, Known{});
     return id;
 }
 
-Id Runtime::run(codec::Job job, std::string data, std::string extra) {
+Id Runtime::run(codec::Job job, std::string_view data, std::string_view extra) {
+    if (!fits(data.size() + extra.size())) return 0;
     // std::function wants to copy, the strings are too large for that
     struct Input {
         codec::Job job;
         std::string data, extra;
     };
-    auto input = std::make_shared<Input>(Input{job, std::move(data), std::move(extra)});
-    return start([input = std::move(input)](Event &event, const Workers::Stop &stop) {
+    auto input = std::make_shared<Input>(Input{job, std::string(data), std::string(extra)});
+    return start(data.size() + extra.size(), [input = std::move(input)](Event &event, const Workers::Stop &stop) {
         input->job.data = input->data;
         input->job.extra = input->extra;
         input->job.stop = &stop;
@@ -466,8 +490,9 @@ Id Runtime::run(codec::Job job, std::string data, std::string extra) {
     });
 }
 
-Id Runtime::run_shader(std::string request) {
-    return start([request = std::make_shared<std::string>(std::move(request))](Event &event, const Workers::Stop &stop) {
+Id Runtime::run_shader(std::string_view request) {
+    if (!fits(request.size())) return 0;
+    return start(request.size(), [request = std::make_shared<std::string>(request)](Event &event, const Workers::Stop &stop) {
         shader::Result result = shader::compile(*request, stop);
         event.failed = result.failed;
         event.data = std::move(result.failed ? result.messages : result.output);

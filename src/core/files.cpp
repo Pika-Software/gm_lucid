@@ -143,7 +143,7 @@ bool is_program(std::string_view name) {
     const std::size_t dot = name.rfind('.');
     if (dot == std::string_view::npos) return false;
     static constexpr std::string_view kExtensions[] = {"exe", "dll", "so", "dylib", "com", "bat", "cmd", "scr", "pif", "msi", "msp", "cpl", "ocx", "sys", "drv",
-                                                       "ps1", "psm1", "vbs", "vbe", "jse", "wsf", "wsh", "hta", "lnk", "url", "reg", "inf", "jar", "sh",
+                                                       "ps1", "psm1", "vbs", "vbe", "jse", "wsf", "wsh", "hta", "lnk", "url", "reg", "inf", "jar", "sh", "msc", "chm", "jnlp", "xll", "scf", "gadget", "application",
                                                        "bash", "desktop", "app", "command", "appimage"};
     return std::any_of(std::begin(kExtensions), std::end(kExtensions), [&](std::string_view extension) { return same_text(name.substr(dot + 1), extension); });
 }

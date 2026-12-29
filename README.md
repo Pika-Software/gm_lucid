@@ -71,6 +71,23 @@ Presets: `linux64`, `win64` (MSVC), `osx64`, `mingw64` (Windows code from Linux,
 
 Builds with a Nix compiler need `patchelf --remove-rpath` before they are used outside of it. Never copy over a module that a running game has loaded: write a new file and `mv` it into place.
 
+## Clients
+
+Every server that a player joins can run Lua, so the client is a build of its own without files, sockets and HTTP. What it has is limited in C++, Lua can't change it:
+
+- one job decodes at most 512 MiB, whatever `limit` asks for
+- jobs that wait and results that nobody polled take at most 1 GiB, then `run` and `compile` return nothing until some are polled
+- the LZMA encoder uses dictionaries up to 64 MiB
+
+Launch options of the game, read from the command line of the process:
+
+- `-nolucid` turns the module off everywhere, `lucid` stays `nil`
+- `-lucid_dev` takes the limits of the client away, for developers. `lucid.limited` tells whether they apply.
+
+The module for servers and the menu refuses to start in a client. `lucid.hardware()` tells the models of processor and graphics cards, the instructions, threads and the size of the memory, nothing that identifies a computer.
+
+All builds have stack protection, read-only tables of functions ( RELRO ) or Control Flow Guard. The decoders are fuzzed: `cmake --preset fuzz && cmake --build --preset fuzz && build/fuzz/codec_fuzz -max_total_time=60 -max_len=4096`.
+
 ## Known limits
 
 - Windows does not replace a file that another program has open. Then `write` fills it in place, so that program can see a part of it.

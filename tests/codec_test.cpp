@@ -319,13 +319,49 @@ int serve() {
     return 0;
 }
 
+// What a client has: a flood of jobs is refused, and what was taken never fails.
+void memory() {
+    Limits limits;
+    limits.memory = 8 * 1024 * 1024;
+    Runtime runtime;
+    runtime.set_limits(limits);
+    const std::string bomb(3 * 1024 * 1024, '\0');
+    const std::string packed = encode(formats()[2], bomb).output;
+    codec::Job job;
+    job.operation = Operation::Inflate;
+    std::size_t started = 0, refused = 0, done = 0;
+    for (int i = 0; i < 5000; ++i) (runtime.run(job, packed, "") != 0 ? started : refused) += 1;
+    CHECK(started > 10 && refused > 10);
+    // nobody polls: the threads stop soon after the limit, each may still add one result
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (done < started && std::chrono::steady_clock::now() < limit) {
+        const auto event = runtime.poll();
+        if (!event) {
+            std::this_thread::yield();
+            continue;
+        }
+        CHECK(!event->failed && event->data.size() == bomb.size());
+        ++done;
+    }
+    CHECK(done == started);
+    // everything was given back, also for a job that is larger than the limit
+    CHECK(runtime.run(job, std::string(20 * 1024 * 1024, 'x'), "") != 0);
+    CHECK(runtime.run(job, packed, "") == 0);
+    // the end while the threads wait
+    Runtime full;
+    full.set_limits(limits);
+    while (full.run(job, packed, "") != 0) {
+    }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
     if (argc > 1 && std::strcmp(argv[1], "--serve") == 0) return serve();
     const std::pair<const char *, void (*)()> tests[] = {
         {"round_trips", round_trips}, {"limits", limits}, {"damaged", damaged}, {"refused_options", refused_options},
-        {"consumed", consumed}, {"checksums", checksums}, {"threads", threads}, {"shutdown", shutdown},
+        {"consumed", consumed}, {"checksums", checksums}, {"threads", threads}, {"shutdown", shutdown}, {"memory", memory},
     };
     for (const auto &[label, test] : tests) {
         if (argc > 1 && std::strcmp(argv[1], label) != 0) continue;

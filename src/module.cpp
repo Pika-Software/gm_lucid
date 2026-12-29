@@ -1,5 +1,6 @@
 #include "core/checksum.hpp"
 #include "core/runtime.hpp"
+#include "core/system.hpp"
 #include "lua/bind.hpp"
 
 #include <algorithm>
@@ -27,6 +28,12 @@ using namespace lua;
 
 // The protocol of the `lucid` table. Raise it when Dreamwork has to know about a change.
 constexpr int kVersion = 2;
+
+#if defined(LUCID_CLIENT)
+// Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
+// the player does not. Only the launch option takes the limits away, nothing that Lua can do.
+constexpr Limits kClientLimits{512u * 1024 * 1024, 1024u * 1024 * 1024, 64u * 1024 * 1024};
+#endif
 
 // What the functions of one Lua state share.
 struct State {
@@ -116,7 +123,7 @@ int poll(lua_State *L) {
 }
 
 // operation, data, extra?, option?, flags?, start?, limit?
-codec::Job check_job(lua_State *L) {
+codec::Job check_job(lua_State *L, const Limits &limits) {
     codec::Job job;
     const auto operation = codec::find_operation(check_string(L, 1, "operation"));
     if (!operation) throw Fault("unknown operation");
@@ -133,11 +140,14 @@ codec::Job check_job(lua_State *L) {
     }
     // strings of LuaJIT end at 2 GiB
     if (!is_none(L, 7)) job.limit = static_cast<std::size_t>(check_integer(L, 7, "limit", 0, 2147483000));
+    job.limit = std::min(job.limit, limits.output);
+    // the data stays the same, a smaller dictionary only finds less
+    if (job.operation == codec::Operation::LzmaEncode) job.flags = std::min(job.flags, limits.dictionary);
     return job;
 }
 
 int compress_process(lua_State *L) {
-    const codec::Result result = codec::process(check_job(L));
+    const codec::Result result = codec::process(check_job(L, self<State>(L).runtime.limits()));
     if (!result.error.empty()) {
         lua_pushnil(L);
         push(L, result.error);
@@ -148,16 +158,22 @@ int compress_process(lua_State *L) {
     return 2;
 }
 
-int compress_run(lua_State *L) {
-    const codec::Job job = check_job(L);
-    lua_pushnumber(L, self<State>(L).runtime.run(job, std::string(job.data), std::string(job.extra)));
+// Nothing if there are too many jobs already.
+int push_job(lua_State *L, Id id) {
+    if (id == 0) return 0;
+    lua_pushnumber(L, id);
     return 1;
+}
+
+int compress_run(lua_State *L) {
+    Runtime &runtime = self<State>(L).runtime;
+    const codec::Job job = check_job(L, runtime.limits());
+    return push_job(L, runtime.run(job, job.data, job.extra));
 }
 
 // request
 int shader_compile(lua_State *L) {
-    lua_pushnumber(L, self<State>(L).runtime.run_shader(std::string(check_string(L, 1, "request"))));
-    return 1;
+    return push_job(L, self<State>(L).runtime.run_shader(check_string(L, 1, "request")));
 }
 
 std::uint32_t check_uint32(lua_State *L, int index, const char *name) {
@@ -470,11 +486,39 @@ int fs_watch(lua_State *L) {
 
 #endif
 
+void push_list(lua_State *L, const std::vector<std::string> &list) {
+    lua_createtable(L, static_cast<int>(list.size()), 0);
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        push(L, list[i]);
+        lua_rawseti(L, -2, static_cast<int>(i + 1));
+    }
+}
+
+int hardware(lua_State *L) {
+    const system::Hardware &found = system::hardware();
+    lua_createtable(L, 0, 5);
+    push(L, found.processor);
+    lua_setfield(L, -2, "processor");
+    lua_pushnumber(L, found.threads);
+    lua_setfield(L, -2, "threads");
+    push_list(L, found.instructions);
+    lua_setfield(L, -2, "instructions");
+    lua_pushnumber(L, static_cast<double>(found.memory));
+    lua_setfield(L, -2, "memory");
+    push_list(L, found.graphics);
+    lua_setfield(L, -2, "graphics");
+    return 1;
+}
+
 void push_library(lua_State *L, State *state) {
-    lua_createtable(L, 0, 8);
+    lua_createtable(L, 0, 10);
     lua_pushnumber(L, kVersion);
     lua_setfield(L, -2, "version");
     set_function<poll>(L, "poll", state);
+    set_function<hardware>(L, "hardware", state);
+    // whether the limits of a client apply
+    lua_pushboolean(L, state->runtime.limits().memory != Limits{}.memory);
+    lua_setfield(L, -2, "limited");
 
     lua_createtable(L, 0, 2);
     set_function<compress_process>(L, "process", state);
@@ -544,7 +588,22 @@ void push_library(lua_State *L, State *state) {
 #endif
 }
 
+#if !defined(LUCID_CLIENT)
+bool global_is_true(lua_State *L, const char *name) {
+    lua_getfield(L, kGlobals, name);
+    const bool value = lua_toboolean(L, -1) != 0;
+    lua_settop(L, -2);
+    return value;
+}
+#endif
+
 int open(lua_State *L) {
+    // the switch of the player, `lucid` stays nil and Dreamwork uses what it has without it
+    if (system::has_option("-nolucid")) return 0;
+#if !defined(LUCID_CLIENT)
+    // somebody renamed the file: sockets and files are nothing for a server that a player joined
+    if (global_is_true(L, "CLIENT") && !global_is_true(L, "MENU_DLL")) throw Fault("lucid: this is the module for servers and the menu, clients need gmcl_lucid");
+#endif
     State *pointer = nullptr;
     {
         std::lock_guard<std::mutex> lock(runtimes_mutex());
@@ -553,7 +612,9 @@ int open(lua_State *L) {
         if (slot == nullptr) {
             auto state = std::make_unique<State>();
             if (!state->runtime.error().empty()) throw Fault("lucid: " + state->runtime.error());
-#if !defined(LUCID_CLIENT)
+#if defined(LUCID_CLIENT)
+            if (!system::has_option("-lucid_dev")) state->runtime.set_limits(kClientLimits);
+#else
             if (std::string root = files::game_folder(); !root.empty()) state->runtime.set_root(std::move(root), is_menu(L));
 #endif
             slot = std::move(state);

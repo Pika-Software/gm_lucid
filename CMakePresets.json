@@ -8,7 +8,8 @@
         { "name": "mingw64", "inherits": "base", "toolchainFile": "${sourceDir}/cmake/mingw64.cmake" },
         { "name": "bench", "inherits": "base", "cacheVariables": { "LUCID_BENCH": "ON" } },
         { "name": "asan", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_C_FLAGS": "-fsanitize=address,undefined", "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined" } },
-        { "name": "tsan", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_C_FLAGS": "-fsanitize=thread", "CMAKE_CXX_FLAGS": "-fsanitize=thread" } }
+        { "name": "tsan", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_C_FLAGS": "-fsanitize=thread", "CMAKE_CXX_FLAGS": "-fsanitize=thread" } },
+        { "name": "fuzz", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_C_COMPILER": "clang", "CMAKE_CXX_COMPILER": "clang++", "LUCID_FUZZ": "ON", "LUCID_TESTS": "OFF", "CMAKE_C_FLAGS": "-fsanitize=address,undefined,fuzzer-no-link", "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined,fuzzer-no-link" } }
     ],
     "buildPresets": [
         { "name": "linux64", "configurePreset": "linux64" },
@@ -17,6 +18,7 @@
         { "name": "mingw64", "configurePreset": "mingw64" },
         { "name": "bench", "configurePreset": "bench" },
         { "name": "asan", "configurePreset": "asan", "targets": ["core_test", "codec_test", "http_test", "websocket_test", "files_test", "shader_test"] },
-        { "name": "tsan", "configurePreset": "tsan", "targets": ["core_test", "codec_test", "http_test", "websocket_test", "files_test", "shader_test"] }
+        { "name": "tsan", "configurePreset": "tsan", "targets": ["core_test", "codec_test", "http_test", "websocket_test", "files_test", "shader_test"] },
+        { "name": "fuzz", "configurePreset": "fuzz", "targets": ["codec_fuzz"] }
     ]
 }

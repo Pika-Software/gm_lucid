@@ -1,5 +1,6 @@
 // Tests of the core without Lua. Usage: core_test [name]
 #include "../src/core/runtime.hpp"
+#include "../src/core/system.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -213,12 +214,25 @@ void shutdown() {
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
 }
 
+void hardware() {
+    const system::Hardware &found = system::hardware();
+    CHECK(!found.processor.empty() && found.threads != 0 && found.memory > 512u * 1024 * 1024);
+#if defined(__x86_64__) || defined(_M_X64)
+    CHECK(!found.instructions.empty() && found.instructions[0] == "sse2");
+#endif
+    std::printf("  %s, %u threads, %.1f GiB\n ", found.processor.c_str(), found.threads, static_cast<double>(found.memory) / 1073741824.0);
+    for (const std::string &name : found.instructions) std::printf(" %s", name.c_str());
+    std::printf("\n");
+    for (const std::string &name : found.graphics) std::printf("  %s\n", name.c_str());
+    CHECK(!system::has_option("-nolucid") && !system::has_option(""));
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
     const std::pair<const char *, void (*)()> tests[] = {
         {"echo", echo}, {"half_close", half_close}, {"large", large}, {"dead_peer", dead_peer}, {"refused", refused},
-        {"name", name}, {"limit", limit}, {"close_before_accept", close_before_accept}, {"shutdown", shutdown},
+        {"name", name}, {"limit", limit}, {"close_before_accept", close_before_accept}, {"shutdown", shutdown}, {"hardware", hardware},
     };
     for (const auto &[label, test] : tests) {
         if (argc > 1 && std::strcmp(argv[1], label) != 0) continue;

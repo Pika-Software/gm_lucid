@@ -47,6 +47,15 @@ jobs:
       - run: cmake --preset ${{ matrix.preset }}
       - run: cmake --build --preset ${{ matrix.preset }} --parallel
       - run: ctest --test-dir build/${{ matrix.preset }} --output-on-failure
+  # every joined server can send data to these decoders
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build clang
+      - run: cmake --preset fuzz
+      - run: cmake --build --preset fuzz --parallel
+      - run: mkdir corpus && build/fuzz/codec_fuzz -max_total_time=120 -max_len=4096 -fork=4 corpus
   module:
     needs: shadercompiler
     strategy:
@@ -118,7 +127,7 @@ jobs:
           if-no-files-found: error
   # One release has everything: Dreamwork takes the latest one that has the file it needs.
   release:
-    needs: [shadercompiler, sanitizers, module, shader-windows, wasm]
+    needs: [shadercompiler, sanitizers, fuzz, module, shader-windows, wasm]
     if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     permissions:

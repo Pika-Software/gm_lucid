@@ -1,17 +1,12 @@
 #include "shader.hpp"
 
+#include "files.hpp"
+
 #include <lucid_shader.h>
 
-#include <exception>
+#include <uv.h>
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
+#include <exception>
 
 #if defined(_WIN32)
 #define LUCID_SHADER_FILE "lucid_shader_win64.dll"
@@ -45,33 +40,13 @@ Library read(Find find) {
 
 // Only from the folder of this module: no search in paths that somebody else could write to.
 Library load() {
-#if defined(_WIN32)
-    HMODULE self = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&available), &self)) {
-        return {};
-    }
-    std::wstring path(32768, L'\0');
-    const DWORD size = GetModuleFileNameW(self, path.data(), static_cast<DWORD>(path.size()));
-    if (size == 0 || size >= path.size()) return {};
-    path.resize(size);
-    path.resize(path.find_last_of(L"\\/") + 1);
-    for (const char letter : std::string_view(LUCID_SHADER_FILE)) path += static_cast<wchar_t>(letter);
-    const HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (module == nullptr) return {};
-    return read([module](const char *name) { return reinterpret_cast<void *>(GetProcAddress(module, name)); });
-#else
-    Dl_info info{};
-    if (dladdr(reinterpret_cast<void *>(&available), &info) == 0 || info.dli_fname == nullptr) return {};
-    std::string path = info.dli_fname;
-    const std::size_t slash = path.rfind('/');
-    // without a slash dlopen would search the paths of the system
-    path = slash == std::string::npos ? "./" : path.substr(0, slash + 1);
-    path += LUCID_SHADER_FILE;
-    void *module = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (module == nullptr) return {};
-    return read([module](const char *name) { return dlsym(module, name); });
-#endif
+    const std::string folder = files::module_folder();
+    static uv_lib_t module;  // stays loaded
+    if (folder.empty() || uv_dlopen((folder + LUCID_SHADER_FILE).c_str(), &module) != 0) return {};
+    return read([](const char *name) {
+        void *symbol = nullptr;
+        return uv_dlsym(&module, name, &symbol) == 0 ? symbol : nullptr;
+    });
 }
 
 const Library &library() {

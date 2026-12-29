@@ -56,10 +56,11 @@ endif()
 add_library(lucid_codec STATIC src/core/codec.cpp src/core/lzw.cpp src/core/checksum.cpp)
 target_link_libraries(lucid_codec PRIVATE ZLIB::ZLIB liblzma lucid_lz4 lucid_xxhash lucid_options)
 
-add_library(lucid_core STATIC src/core/runtime.cpp src/core/threads.cpp src/core/shader.cpp src/core/http.cpp src/core/websocket.cpp)
-target_compile_definitions(lucid_core PUBLIC LUCID_HTTP)
+add_library(lucid_core STATIC src/core/runtime.cpp src/core/threads.cpp src/core/shader.cpp src/core/module_folder.cpp src/core/http.cpp
+    src/core/websocket.cpp src/core/files.cpp src/core/watch.cpp src/core/text.cpp)
+target_compile_definitions(lucid_core PUBLIC LUCID_HTTP LUCID_FILES)
 target_link_libraries(lucid_core PUBLIC uv_a lucid_codec PRIVATE libcurl_static ZLIB::ZLIB lucid_options)
-add_library(lucid_core_client STATIC src/core/runtime.cpp src/core/threads.cpp src/core/shader.cpp)
+add_library(lucid_core_client STATIC src/core/runtime.cpp src/core/threads.cpp src/core/shader.cpp src/core/module_folder.cpp)
 target_link_libraries(lucid_core_client PUBLIC uv_a lucid_codec PRIVATE lucid_options)
 
 foreach(core lucid_core lucid_core_client)
@@ -93,7 +94,7 @@ lucid_module(lucid_client gmcl_lucid lucid_core_client LUCID_CLIENT)
 
 if(LUCID_TESTS)
     enable_testing()
-    set(tests core codec http websocket)
+    set(tests core codec http websocket files)
     if(TARGET lucid_shader)
         list(APPEND tests shader)
     endif()

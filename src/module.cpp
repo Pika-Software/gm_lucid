@@ -78,6 +78,10 @@ int poll(lua_State *L) {
         push(L, event->data);
         lua_pushboolean(L, event->binary);
         return 4;
+    case Event::Type::Change:
+        begin("change");
+        push(L, event->data);
+        return 3;
     case Event::Type::End:
         begin("end");
         return 2;
@@ -363,6 +367,86 @@ int tcp_unsent(lua_State *L) {
     return 1;
 }
 
+// operation, path, data or target?, offset?, length?
+files::Request check_file(lua_State *L) {
+    using files::Operation;
+    static constexpr std::pair<std::string_view, Operation> kNames[] = {
+        {"read", Operation::Read},     {"write", Operation::Write},           {"append", Operation::Append},
+        {"remove", Operation::Remove}, {"remove_all", Operation::RemoveAll},  {"rename", Operation::Rename},
+        {"stat", Operation::Stat},     {"create_folder", Operation::MakeFolder}, {"list", Operation::List},
+    };
+    const std::string_view name = check_string(L, 1, "operation");
+    const auto found = std::find_if(std::begin(kNames), std::end(kNames), [&](const auto &entry) { return entry.first == name; });
+    if (found == std::end(kNames)) throw Fault("unknown operation");
+    files::Request request;
+    request.operation = found->second;
+    request.path = check_string(L, 2, "path");
+    if (request.operation == Operation::Write || request.operation == Operation::Append) request.data = check_string(L, 3, "data");
+    if (request.operation == Operation::Rename) request.target = check_string(L, 3, "target");
+    if (!is_none(L, 4)) request.offset = static_cast<std::uint64_t>(check_integer(L, 4, "offset", 0, 9007199254740991.0));
+    if (!is_none(L, 5)) request.length = static_cast<std::uint64_t>(check_integer(L, 5, "length", 0, 9007199254740991.0));
+    return request;
+}
+
+int fs_process(lua_State *L) {
+    const files::Request request = check_file(L);
+    const files::Reply reply = self<State>(L).runtime.file(request);
+    if (!reply.error.empty()) {
+        lua_pushnil(L);
+        push(L, reply.error);
+        return 2;
+    }
+    switch (request.operation) {
+    case files::Operation::Read:
+        push(L, reply.data);
+        lua_pushnumber(L, static_cast<double>(reply.size));
+        return 2;
+    case files::Operation::Stat:
+        lua_pushnumber(L, static_cast<double>(reply.size));
+        lua_pushboolean(L, reply.folder);
+        lua_pushnumber(L, reply.modified);
+        lua_pushnumber(L, reply.created);
+        lua_pushnumber(L, reply.accessed);
+        return 5;
+    case files::Operation::List:  // files, folders
+        for (const bool folders : {false, true}) {
+            lua_createtable(L, 0, 0);
+            int count = 0;
+            for (const files::Entry &entry : reply.entries) {
+                if (entry.folder != folders) continue;
+                push(L, entry.name);
+                lua_rawseti(L, -2, ++count);
+            }
+        }
+        return 2;
+    default:
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+}
+
+int fs_run(lua_State *L) {
+    files::Request request = check_file(L);
+    if (request.operation == files::Operation::Stat || request.operation == files::Operation::List) throw Fault("only process can do this");
+    lua_pushnumber(L, self<State>(L).runtime.start_file(std::move(request)));
+    return 1;
+}
+
+// folders
+int fs_watch(lua_State *L) {
+    if (lua_type(L, 1) != Table) throw Fault("folders must be a table");
+    lua_settop(L, 1);
+    std::vector<std::string> folders;
+    const std::size_t size = lua_objlen(L, 1);
+    for (std::size_t i = 1; i <= size; ++i) {
+        lua_rawgeti(L, 1, static_cast<int>(i));
+        folders.emplace_back(check_string(L, 2, "folder"));
+        lua_settop(L, 1);
+    }
+    lua_pushnumber(L, self<State>(L).runtime.watch(folders));
+    return 1;
+}
+
 #endif
 
 void push_library(lua_State *L, State *state) {
@@ -415,6 +499,16 @@ void push_library(lua_State *L, State *state) {
     set_function<tcp_abort>(L, "abort", state);
     set_function<tcp_unsent>(L, "unsent", state);
     lua_setfield(L, -2, "ws");
+
+    // only if the module is in a game
+    if (state->runtime.has_files()) {
+        lua_createtable(L, 0, 4);
+        set_function<fs_process>(L, "process", state);
+        set_function<fs_run>(L, "run", state);
+        set_function<fs_watch>(L, "watch", state);
+        set_function<tcp_abort>(L, "unwatch", state);
+        lua_setfield(L, -2, "fs");
+    }
 #endif
 
 #if defined(LUCID_BENCH)
@@ -432,6 +526,9 @@ int open(lua_State *L) {
         if (slot == nullptr) {
             auto state = std::make_unique<State>();
             if (!state->runtime.error().empty()) throw Fault("lucid: " + state->runtime.error());
+#if !defined(LUCID_CLIENT)
+            if (std::string root = files::game_folder(); !root.empty()) state->runtime.set_root(std::move(root));
+#endif
             slot = std::move(state);
         }
         pointer = slot.get();

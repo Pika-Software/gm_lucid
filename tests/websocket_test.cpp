@@ -1,6 +1,7 @@
 // Tests of the WebSocket client without Lua. Usage: websocket_test [name], or for tests/websocket.py:
 // websocket_test --echo <url> [option=value]... sends every message back until the server closes.
 #include "../src/core/http.hpp"
+#include "../src/core/text.hpp"
 #include "../src/core/websocket.hpp"
 
 #include <chrono>
@@ -137,8 +138,8 @@ void frames() {
 }
 
 void utf8() {
-    for (const char *good : {"", "plain ascii text", "\xC2\x80", "\xDF\xBF", "\xE0\xA0\x80", "\xED\x9F\xBF", "\xEE\x80\x80", "\xF0\x90\x80\x80", "\xF4\x8F\xBF\xBF", "12345678\xE2\x82\xAC"}) CHECK(ws::is_utf8(good));
-    for (const char *bad : {"\x80", "\xC0\x80", "\xC1\xBF", "\xC2", "\xE0\x80\x80", "\xED\xA0\x80", "\xF0\x80\x80\x80", "\xF4\x90\x80\x80", "\xF5\x80\x80\x80", "\xE2\x82", "1234567\xFF"}) CHECK(!ws::is_utf8(bad));
+    for (const char *good : {"", "plain ascii text", "\xC2\x80", "\xDF\xBF", "\xE0\xA0\x80", "\xED\x9F\xBF", "\xEE\x80\x80", "\xF0\x90\x80\x80", "\xF4\x8F\xBF\xBF", "12345678\xE2\x82\xAC"}) CHECK(is_utf8(good));
+    for (const char *bad : {"\x80", "\xC0\x80", "\xC1\xBF", "\xC2", "\xE0\x80\x80", "\xED\xA0\x80", "\xF0\x80\x80\x80", "\xF4\x90\x80\x80", "\xF5\x80\x80\x80", "\xE2\x82", "1234567\xFF"}) CHECK(!is_utf8(bad));
     CHECK(ws::write_close(1000, std::string(122, 'a') + "\xC3\xA9").size() == 2 + 122);  // cut in front of the character
     CHECK(ws::write_close(1005, "a").empty());
 }

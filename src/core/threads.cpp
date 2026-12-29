@@ -27,13 +27,14 @@ std::thread quiet_thread(std::function<void()> body) {
 }
 
 // the game needs its main thread, its renderer and sounds
-Workers::Workers() : limit_(std::clamp<std::size_t>(std::thread::hardware_concurrency(), 3, 6) - 2) {}
+Workers::Workers(std::size_t limit, bool finish)
+    : limit_(limit != 0 ? limit : std::clamp<std::size_t>(std::thread::hardware_concurrency(), 3, 6) - 2), finish_(finish) {}
 
 Workers::~Workers() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = true;
-        jobs_.clear();
+        if (!finish_) jobs_.clear();
     }
     wake_.notify_all();
     for (std::thread &thread : threads_) thread.join();
@@ -58,7 +59,7 @@ void Workers::work() {
         ++idle_;
         wake_.wait(lock, [this] { return stop_ || !jobs_.empty(); });
         --idle_;
-        if (stop_) return;
+        if (jobs_.empty()) return;
         {
             const Job job = std::move(jobs_.front());
             jobs_.pop_front();

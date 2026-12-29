@@ -5,7 +5,7 @@ The native module of [Dreamwork](https://github.com/Pika-Software/dreamwork) for
 | file | realm | contents |
 | --- | --- | --- |
 | `gmsv_lucid_<platform>.dll` | server, menu | everything |
-| `gmcl_lucid_<platform>.dll` | client | compression, checksums and shaders, no raw sockets, no HTTP, no WebSockets |
+| `gmcl_lucid_<platform>.dll` | client | compression, checksums and shaders, no raw sockets, no HTTP, no WebSockets, no files |
 | `lucid_shader_<platform>.dll` | all, optional | the shader compiler, without it `lucid.shader` is missing |
 
 `<platform>` is `linux64`, `win64` or `osx64`. The files go into `garrysmod/lua/bin`.
@@ -29,9 +29,13 @@ Any server a player joins can run Lua on their client, so the client build is co
 - A request sends only the headers it was given and `Accept-Encoding: gzip, deflate`. Such bodies come decoded, `max_size` counts the decoded bytes. With an own `Accept-Encoding` or `Range` the body comes as sent.
 - A request can choose the address to connect to, the DNS servers and the proxy. `public_only` refuses private addresses after DNS and redirects.
 - WebSockets use the same connections, DNS, TLS and limits. The protocol is `src/core/websocket.cpp` with `permessage-deflate`, curl only moves the bytes. Pings are answered by the module, `lucid.ws.close` waits for the answer of the server.
+- Files: `lucid.fs` works in the `garrysmod` folder that the module was loaded from, Lua can neither name nor choose another one. Everything there can be read, only `data/` can be changed, and programs ( `exe`, `dll`, `so`, ... ) can't be written. Links that the owner of the server made are followed, deleting a folder never goes through them.
+- `write` replaces a file at once. Operations on the same file keep their order, on whatever thread they run, and all of them are done before the module is unloaded.
+- Names match in any case and new ones are lower case, both like in the engine.
+- `lucid.fs.watch` reports changes in folders within about 10 ms, without what is in their folders. It ends when a folder is removed or replaced.
 - Requests with own DNS servers or `public_only` share neither connections nor DNS answers with others.
 
-Dreamwork wraps this in `dreamwork.engine.tcp`, `std.http.client`, `std.WebSocket`, `std.compress` and `std.checksum`, use those instead of the global `lucid`.
+Dreamwork wraps this in `dreamwork.engine.tcp`, `std.http.client`, `std.WebSocket`, `dreamwork.vfs`, `std.compress` and `std.checksum`, use those instead of the global `lucid`.
 
 ## WebAssembly modules
 
@@ -67,6 +71,8 @@ Builds with a Nix compiler need `patchelf --remove-rpath` before they are used o
 
 ## Known limits
 
+- Windows does not replace a file that another program has open. Then `write` fills it in place, so that program can see a part of it.
+- Wine loses some changes when several folders are watched, and keeps a watched folder that was removed.
 - A slow DNS lookup of `lucid.tcp.connect` can delay a map change, libuv cannot cancel one that already runs. HTTP is not affected.
 - HTTP/1.1 only.
 - DEFLATE level 1 compresses 20 - 25 % worse than zlib, the other levels are about the same.

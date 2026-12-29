@@ -99,8 +99,6 @@ private:
     std::string error_;
 };
 
-bool is_utf8(std::string_view text);
-
 struct CloseReason {
     int code = kNoCode;
     std::string text;

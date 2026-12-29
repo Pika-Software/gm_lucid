@@ -22,8 +22,8 @@ public:
     using Stop = std::atomic<bool>;
     using Job = std::function<void(const Stop &stop)>;
 
-    Workers();
-    // Drops what did not start and waits for the rest.
+    // `limit` 0: what the processor allows. With `finish` the end waits for all jobs, else what did not start is dropped.
+    explicit Workers(std::size_t limit = 0, bool finish = false);
     ~Workers();
     Workers(const Workers &) = delete;
     Workers &operator=(const Workers &) = delete;
@@ -35,6 +35,7 @@ private:
     void work();
 
     const std::size_t limit_;
+    const bool finish_;
     std::mutex mutex_;
     std::condition_variable wake_;
     std::deque<Job> jobs_;

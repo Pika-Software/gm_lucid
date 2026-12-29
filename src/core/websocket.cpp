@@ -1,5 +1,7 @@
 #include "websocket.hpp"
 
+#include "text.hpp"
+
 #include <uv.h>
 #include <zlib.h>
 
@@ -66,12 +68,6 @@ std::string base64(const std::uint8_t *data, std::size_t size) {
     return out;
 }
 
-char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; }
-
-bool same(std::string_view a, std::string_view b) {
-    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) { return lower(x) == lower(y); });
-}
-
 std::string_view trim(std::string_view text) {
     const std::size_t first = text.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos) return {};
@@ -93,7 +89,7 @@ std::vector<std::string_view> values_of(std::string_view headers, std::string_vi
     std::vector<std::string_view> values;
     for (const std::string_view line : split(headers, '\n')) {
         const std::size_t colon = line.find(':');
-        if (colon == std::string_view::npos || !same(line.substr(0, colon), name)) continue;
+        if (colon == std::string_view::npos || !same_text(line.substr(0, colon), name)) continue;
         for (const std::string_view value : split(line.substr(colon + 1), ',')) values.push_back(value);
     }
     return values;
@@ -101,13 +97,13 @@ std::vector<std::string_view> values_of(std::string_view headers, std::string_vi
 
 std::string read_extension(std::string_view value, Compression &compression) {
     const std::vector<std::string_view> parts = split(value, ';');
-    if (parts.empty() || !same(parts[0], kOffer) || compression.enabled) return "the server uses an extension that was not offered";
+    if (parts.empty() || !same_text(parts[0], kOffer) || compression.enabled) return "the server uses an extension that was not offered";
     compression.enabled = true;
     for (std::size_t i = 1; i < parts.size(); ++i) {
-        if (same(parts[i], "server_no_context_takeover")) compression.server_takeover = false;
-        else if (same(parts[i], "client_no_context_takeover")) compression.client_takeover = false;
+        if (same_text(parts[i], "server_no_context_takeover")) compression.server_takeover = false;
+        else if (same_text(parts[i], "client_no_context_takeover")) compression.client_takeover = false;
         // a smaller window needs nothing from us, one for the client was not offered
-        else if (!same(trim(parts[i].substr(0, parts[i].find('='))), "server_max_window_bits")) return "unknown parameter of the compression";
+        else if (!same_text(trim(parts[i].substr(0, parts[i].find('='))), "server_max_window_bits")) return "unknown parameter of the compression";
     }
     return {};
 }
@@ -145,7 +141,7 @@ std::string accept_of(std::string_view key) {
 std::string check_answer(std::string_view headers, std::string_view key, std::string_view protocols, bool offered, Compression &compression) {
     const auto has = [&](std::string_view name, std::string_view value) {
         const auto values = values_of(headers, name);
-        return std::any_of(values.begin(), values.end(), [&](std::string_view entry) { return same(entry, value); });
+        return std::any_of(values.begin(), values.end(), [&](std::string_view entry) { return same_text(entry, value); });
     };
     if (!has("Upgrade", "websocket") || !has("Connection", "upgrade")) return "the server did not switch to WebSocket";
     const auto accept = values_of(headers, "Sec-WebSocket-Accept");
@@ -388,34 +384,6 @@ bool Decoder::end_frame() {
 }
 
 // --- Close frames
-
-bool is_utf8(std::string_view text) {
-    const auto *at = reinterpret_cast<const std::uint8_t *>(text.data()), *const end = at + text.size();
-    while (at != end) {
-        if (end - at >= 8) {
-            std::uint64_t word;
-            std::memcpy(&word, at, 8);
-            if ((word & 0x8080808080808080u) == 0) {
-                at += 8;
-                continue;
-            }
-        }
-        const std::uint8_t first = *at++;
-        if (first < 0x80) continue;
-        int more = 0;
-        std::uint8_t low = 0x80, high = 0xBF;  // of the second byte: no overlong forms, no surrogates, up to U+10FFFF
-        if (first >= 0xC2 && first <= 0xDF) more = 1;
-        else if (first >= 0xE0 && first <= 0xEF) more = 2, low = first == 0xE0 ? 0xA0 : 0x80, high = first == 0xED ? 0x9F : 0xBF;
-        else if (first >= 0xF0 && first <= 0xF4) more = 3, low = first == 0xF0 ? 0x90 : 0x80, high = first == 0xF4 ? 0x8F : 0xBF;
-        else return false;
-        while (more-- > 0) {
-            if (at == end || *at < low || *at > high) return false;
-            ++at;
-            low = 0x80, high = 0xBF;
-        }
-    }
-    return true;
-}
 
 bool is_code(int code) { return (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) || (code >= 3000 && code <= 4999); }
 

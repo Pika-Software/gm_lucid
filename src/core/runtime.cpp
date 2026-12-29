@@ -1,5 +1,7 @@
 #include "runtime.hpp"
 
+#include "watch.hpp"
+
 #if defined(LUCID_HTTP)
 #include "http.hpp"
 #endif
@@ -121,6 +123,9 @@ Runtime::Runtime() : read_buffer_(64 * 1024) {
 
 Runtime::~Runtime() {
     workers_.reset();  // jobs emit events, the loop still has to be there
+#if defined(LUCID_FILES)
+    file_workers_.reset();  // everything is written
+#endif
     if (!loop_ready_) return;
     post([this] { stop_loop(); });
     thread_.join();
@@ -134,6 +139,9 @@ void Runtime::stop_loop() {
     for (Socket *socket : open) finish(socket, {});
 #if defined(LUCID_HTTP)
     http_.reset();
+#endif
+#if defined(LUCID_FILES)
+    watches_.reset();
 #endif
     uv_close(reinterpret_cast<uv_handle_t *>(&wake_), nullptr);
 }
@@ -352,7 +360,7 @@ bool Runtime::close(Id id, bool abort) {
 
 std::optional<std::size_t> Runtime::unsent(Id id) const {
     const Known *known = usable(id);
-    if (known == nullptr) return std::nullopt;
+    if (known == nullptr || known->link == nullptr) return std::nullopt;
     return known->link->unsent.load();
 }
 
@@ -431,6 +439,63 @@ Id Runtime::run_shader(std::string request) {
         if (!result.failed) event.messages = std::move(result.messages);
     });
 }
+
+#if defined(LUCID_FILES)
+void Runtime::set_root(std::string root) {
+    root_ = std::move(root);
+    files_ = std::make_unique<files::Files>(root_);
+}
+
+files::Reply Runtime::file(const files::Request &request) { return files_->run(request, files_->enter(request)); }
+
+Id Runtime::start_file(files::Request request) {
+    if (file_workers_ == nullptr) file_workers_ = std::make_unique<Workers>(2, true);
+    const Id id = next_id_++;
+    const auto turn = files_->enter(request);
+    const auto shared = std::make_shared<files::Request>(std::move(request));
+    try {
+        file_workers_->run([this, id, turn, shared](const Workers::Stop &stop) {
+            files::Reply reply = files_->run(*shared, turn, &stop);
+            Event event{Event::Type::Result};
+            event.id = id;
+            event.failed = !reply.error.empty();
+            event.data = std::move(event.failed ? reply.error : reply.data);
+            event.consumed = static_cast<std::size_t>(reply.size);
+            emit(std::move(event));
+        });
+    } catch (...) {
+        files_->give_up(turn);
+        throw;
+    }
+    known_.emplace(id, Known{});
+    return id;
+}
+
+Id Runtime::watch(const std::vector<std::string> &folders) {
+    const Id id = next_id_++;
+    known_.emplace(id, Known{});
+    post([this, id, folders] {
+        if (stopping_) return;
+        std::vector<std::string> found;
+        std::string error;
+        for (const std::string &folder : folders) {
+            if (error = files::check_path(folder); !error.empty()) break;
+            if (auto path = files_->find(folder)) found.push_back(std::move(*path));
+        }
+        if (error.empty() && found.empty()) error = "no such folder";
+        if (!error.empty()) {
+            Event event{Event::Type::Close};
+            event.id = id;
+            event.data = error;
+            emit(std::move(event));
+            return;
+        }
+        if (watches_ == nullptr) watches_ = std::make_unique<Watches>(&loop_, [this](Event event) { emit(std::move(event)); });
+        watches_->start(id, found);
+    });
+    return id;
+}
+#endif
 
 const Runtime::Known *Runtime::usable(Id id) const {
     const auto found = known_.find(id);
@@ -582,6 +647,9 @@ void Runtime::connect_next(Socket *socket, std::string error) {
 void Runtime::end_socket(Id id, bool abort) {
 #if defined(LUCID_HTTP)
     if (http_ != nullptr && http_->cancel(id)) return;
+#endif
+#if defined(LUCID_FILES)
+    if (watches_ != nullptr && watches_->stop(id)) return;
 #endif
     Socket *socket = find(id);
     if (socket == nullptr || socket->state == Socket::State::Lingering) return;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "codec.hpp"
+#include "files.hpp"
 #include "shader.hpp"
 #include "threads.hpp"
 
@@ -34,13 +35,13 @@ struct Link {
 };
 
 struct Event {
-    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close, Response, Result, Message };
+    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close, Response, Result, Message, Change };
 
     Type type;
     Id id = 0;
     Id peer = 0;                 // Accept: id of the new connection
     int port = 0;                // Connect, Accept, Response: status, Close of a WebSocket: code or 0
-    std::string data{};          // Data: bytes, Connect / Accept: address, Close: error or empty, Response: header lines, Result: output or error
+    std::string data{};          // Data: bytes, Connect / Accept: address, Close: error or empty, Response: header lines, Result: output or error, Change: name or empty
     std::shared_ptr<Link> link{};  // Accept, Data, Message
     std::string url{};           // Response: after redirects, Close of a WebSocket: reason
     std::string address{};       // Response: IP that answered
@@ -90,6 +91,7 @@ struct ListenResult {
 };
 
 class Http;
+class Watches;
 
 class Runtime {
 public:
@@ -125,6 +127,19 @@ public:
     // Throws std::system_error if there is no thread.
     Id run(codec::Job job, std::string data, std::string extra);
     Id run_shader(std::string request);
+
+#if defined(LUCID_FILES)
+    // Nothing if the module is not in a game.
+    bool has_files() const { return !root_.empty(); }
+    // Of tests, before anything else.
+    void set_root(std::string root);
+    // Right now, after what was started before on the same files.
+    files::Reply file(const files::Request &request);
+    // On another thread, answered by one Result event.
+    Id start_file(files::Request request);
+    // Paths like the ones of files, those that do not exist are skipped. `close` ends it.
+    Id watch(const std::vector<std::string> &folders);
+#endif
 
     std::optional<Event> poll();
 
@@ -181,6 +196,13 @@ private:
     std::vector<char> read_buffer_;
 #if defined(LUCID_HTTP)
     std::unique_ptr<Http> http_;
+#endif
+#if defined(LUCID_FILES)
+    std::unique_ptr<Watches> watches_;
+    // Lua thread
+    std::string root_;
+    std::unique_ptr<files::Files> files_;
+    std::unique_ptr<Workers> file_workers_;  // own ones: a slow disk may not hold up compression
 #endif
     bool stopping_ = false;
 };

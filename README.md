@@ -25,13 +25,13 @@ Any server a player joins can run Lua on their client, so the client build is co
 
 - Shaders: `lucid.shader.compile` turns HLSL into Direct3D 9 bytecode with vkd3d-shader, on the same threads as compression. The compiler is a library of its own because it is LGPL. It runs in a sandbox: its machine code is made of the WebAssembly module, so a broken shader can only damage the memory of its own job, see `modules/shadercompiler/README.md`. A job ends after 10 s or with 1 GiB of memory.
 
-- HTTP is libcurl on the same loop, DNS for it c-ares. TLS is Schannel on Windows and mbedTLS elsewhere, always with a check of the certificate.
+- HTTP is libcurl on the same loop, DNS for it c-ares. TLS is Schannel on Windows and mbedTLS elsewhere, always with a check of the certificate. HTTP/2 (nghttp2) is used if the server has it, requests to one host then share a connection. `http1 = true` turns it off for a request.
 - A request sends only the headers it was given and `Accept-Encoding: gzip, deflate`. Such bodies come decoded, `max_size` counts the decoded bytes. With an own `Accept-Encoding` or `Range` the body comes as sent.
 - A request can choose the address to connect to, the DNS servers and the proxy. `public_only` refuses private addresses after DNS and redirects.
 - The body of a request can be sent piece by piece ( `stream` ), and receiving can be paused, so neither has to fit into memory.
 - `file:` URLs never reach curl, not by a redirect either. Dreamwork answers them itself from its own file system.
 - WebSockets use the same connections, DNS, TLS and limits. The protocol is `src/core/websocket.cpp` with `permessage-deflate`, curl only moves the bytes. Pings are answered by the module, `lucid.ws.close` waits for the answer of the server.
-- Files: `lucid.fs` works in the `garrysmod` folder that the module was loaded from, Lua can neither name nor choose another one. Everything there can be read, only `data/` can be changed, and programs ( `exe`, `dll`, `so`, ... ) can't be written. Links that the owner of the server made are followed, deleting a folder never goes through them.
+- Files: `lucid.fs` works in the `garrysmod` folder that the module was loaded from, Lua can neither name nor choose another one. Everything there can be read. On a server only `data/` can be changed, in the main menu the whole folder ( `lucid.fs.everywhere` ), and programs ( `exe`, `dll`, `so`, ... ) can't be written anywhere. Whether a state is the menu is asked from the engine, the global `MENU_DLL` alone unlocks nothing. Links that the owner of the server made are followed, deleting a folder never goes through them.
 - `write` replaces a file at once. Operations on the same file keep their order, on whatever thread they run, and all of them are done before the module is unloaded.
 - Names match in any case and new ones are lower case, both like in the engine.
 - `lucid.fs.watch` reports changes in folders within about 10 ms, without what is in their folders. It ends when a folder is removed or replaced.
@@ -76,12 +76,12 @@ Builds with a Nix compiler need `patchelf --remove-rpath` before they are used o
 - Windows does not replace a file that another program has open. Then `write` fills it in place, so that program can see a part of it.
 - Wine loses some changes when several folders are watched, and keeps a watched folder that was removed.
 - A slow DNS lookup of `lucid.tcp.connect` can delay a map change, libuv cannot cancel one that already runs. HTTP is not affected.
-- HTTP/1.1 only.
+- HTTP/2 only with TLS, plain `http:` uses HTTP/1.1. No HTTP/3.
 - DEFLATE level 1 compresses 20 - 25 % worse than zlib, the other levels are about the same.
 - LZMA streams with `lc + lp > 4` can't be decoded. Nothing that `util.Compress` makes has them.
 
 ## License
 
-MIT, see `LICENSE`. Contains [libuv](https://github.com/libuv/libuv) (MIT), [curl](https://github.com/curl/curl) (curl license), [c-ares](https://github.com/c-ares/c-ares) (MIT), [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) (Apache-2.0, not on Windows), [zlib-ng](https://github.com/zlib-ng/zlib-ng) (zlib license), [lz4](https://github.com/lz4/lz4) (BSD-2-Clause), [liblzma](https://github.com/tukaani-project/xz) (0BSD) and [xxHash](https://github.com/Cyan4973/xxHash) (BSD-2-Clause).
+MIT, see `LICENSE`. Contains [libuv](https://github.com/libuv/libuv) (MIT), [curl](https://github.com/curl/curl) (curl license), [nghttp2](https://github.com/nghttp2/nghttp2) (MIT), [c-ares](https://github.com/c-ares/c-ares) (MIT), [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) (Apache-2.0, not on Windows), [zlib-ng](https://github.com/zlib-ng/zlib-ng) (zlib license), [lz4](https://github.com/lz4/lz4) (BSD-2-Clause), [liblzma](https://github.com/tukaani-project/xz) (0BSD) and [xxHash](https://github.com/Cyan4973/xxHash) (BSD-2-Clause).
 
 `modules/shadercompiler` and `lucid_shader_<platform>.dll` are LGPL-2.1-or-later, like [vkd3d](https://gitlab.winehq.org/wine/vkd3d) that they contain. The library also has the runtime headers of [wabt](https://github.com/WebAssembly/wabt) (Apache-2.0). Every other module has its license in its folder.

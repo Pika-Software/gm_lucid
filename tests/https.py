@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Certificates and DNS servers against real ones on this computer. Usage: tests/https.py <http_test>. Needs openssl, about 5 s
-import http.server, os, socket, ssl, struct, subprocess, sys, tempfile, threading
+import http.server, os, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading
 
 TEST = [*sys.argv[1:-1], os.path.abspath(sys.argv[-1])]  # a launcher like wine can come first
 failed = 0
@@ -119,5 +119,26 @@ commonName = supplied
     check("a public name with a private address is refused", answer[2] == "the address is not public", answer)
     answer = get("http://127.0.0.1:%d/" % plain, http_proxy="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1", ALL_PROXY="http://127.0.0.1:1")
     check("proxies of the environment are ignored", answer[0] == "200", answer)
+
+    node = shutil.which("node")
+    if node:
+        process = subprocess.Popen([node, os.path.join(os.path.dirname(os.path.abspath(__file__)), "http2.mjs"), *good], stdout=subprocess.PIPE, text=True)
+        try:
+            url = "https://game.example:%d" % int(process.stdout.readline())
+            options = [ca, "dns=" + server]
+            answer = get(url + "/wait", *options, "count=60")
+            check("HTTP/2, 60 requests share one connection", answer[0] == "200" and answer[3] == "HTTP/2.0 GET 0 bytes, 1 sessions", answer)
+            answer = get(url + "/", *options, "http1")
+            check("HTTP/1.1 if it is wanted", answer[3].startswith("HTTP/1.1 GET"), answer)
+            answer = get(url + "/", *options, "upload=3000001")
+            check("a body in parts with HTTP/2", answer[3].startswith("HTTP/2.0 POST 3000001 bytes"), answer)
+            answer = get(url + "/large?size=20000000", *options, "size", "count=2")
+            check("a large body with HTTP/2", answer[0] == "200" and answer[2] == "" and answer[3] == "20000000", answer)
+            answer = get(url + "/", "dns=" + server)
+            check("unknown CA is refused with HTTP/2", answer[0] == "0" and answer[2] != "", answer)
+        finally:
+            process.kill()
+    else:
+        print("HTTP/2: skipped, needs node")
 
 sys.exit(failed != 0)

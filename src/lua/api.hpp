@@ -50,5 +50,7 @@ LUCID_LUA_API(LUCID_DECLARE)
 
 // Empty if everything was found.
 std::string load();
+// Whether the engine itself says that this is the main menu. A global like MENU_DLL can be set by anybody.
+bool is_menu(lua_State *L);
 
 }  // namespace lucid::lua

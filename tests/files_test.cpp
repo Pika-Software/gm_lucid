@@ -115,6 +115,24 @@ void test_paths() {
     CHECK(game.get("data/a.txt") == "a");
 }
 
+// The main menu
+void test_everywhere() {
+    Game game;
+    game.runtime.set_root(game.root.generic_string() + "/", true);
+    game.put("lua/menu/a.lua", "old");
+    CHECK(game.error(Operation::Write, "lua/menu/a.lua", "new").empty() && game.get("lua/menu/a.lua") == "new");
+    CHECK(game.error(Operation::Write, "Top.txt", "1").empty() && game.get("top.txt") == "1");
+    CHECK(game.error(Operation::MakeFolder, "addons/x/lua").empty() && fs::is_directory(game.root / "addons/x/lua"));
+    CHECK(game.error(Operation::Rename, "top.txt", "cfg.txt").empty() && game.error(Operation::Append, "cfg.txt", "2").empty() && game.get("cfg.txt") == "12");
+    CHECK(game.error(Operation::RemoveAll, "addons").empty() && game.error(Operation::Remove, "cfg.txt").empty());
+    for (const char *path : {"", "..", "../x", "lua/../../x", "/etc/x", "lua/bin/gmsv_x_linux64.dll", "x.exe", "bin/x.so"}) {
+        CHECK(!game.error(Operation::Write, path, "x").empty());
+        CHECK(!game.error(Operation::RemoveAll, path).empty());
+        CHECK(!game.error(Operation::Rename, "lua/menu/a.lua", path).empty());
+    }
+    CHECK(fs::exists(game.root / "lua/menu/a.lua") && !fs::exists(game.top / "x"));
+}
+
 void test_basic() {
     Game game;
     const std::string bytes("a\0\r\n\xFF", 5);
@@ -337,7 +355,7 @@ void test_watch_own() {
 }
 
 const std::pair<const char *, void (*)()> kTests[] = {
-    {"paths", test_paths}, {"basic", test_basic}, {"case", test_case},   {"links", test_links},
+    {"paths", test_paths}, {"everywhere", test_everywhere}, {"basic", test_basic}, {"case", test_case},   {"links", test_links},
     {"order", test_order}, {"complete", test_complete}, {"watch", test_watch}, {"watch_own", test_watch_own},
 };
 

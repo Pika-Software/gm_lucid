@@ -302,6 +302,7 @@ HttpRequest check_request(lua_State *L) {
     option(L, "connect_timeout", [&](const char *name) { request.connect_timeout_ms = check_seconds(L, name); });
     option(L, "redirects", [&](const char *name) { request.redirects = static_cast<int>(check_integer(L, -1, name, 0, 100)); });
     option(L, "max_size", [&](const char *name) { request.max_size = static_cast<std::uint64_t>(check_integer(L, -1, name, 0, 2147483647)); });
+    option(L, "http1", [&](const char *) { request.http1 = lua_toboolean(L, -1) != 0; });
     option(L, "public_only", [&](const char *) { request.public_only = lua_toboolean(L, -1) != 0; });
     option(L, "ip_version", [&](const char *name) {
         request.ip_version = static_cast<int>(check_integer(L, -1, name, 4, 6));
@@ -526,7 +527,9 @@ void push_library(lua_State *L, State *state) {
 
     // only if the module is in a game
     if (state->runtime.has_files()) {
-        lua_createtable(L, 0, 4);
+        lua_createtable(L, 0, 5);
+        lua_pushboolean(L, state->runtime.writes_everywhere());
+        lua_setfield(L, -2, "everywhere");
         set_function<fs_process>(L, "process", state);
         set_function<fs_run>(L, "run", state);
         set_function<fs_watch>(L, "watch", state);
@@ -551,7 +554,7 @@ int open(lua_State *L) {
             auto state = std::make_unique<State>();
             if (!state->runtime.error().empty()) throw Fault("lucid: " + state->runtime.error());
 #if !defined(LUCID_CLIENT)
-            if (std::string root = files::game_folder(); !root.empty()) state->runtime.set_root(std::move(root));
+            if (std::string root = files::game_folder(); !root.empty()) state->runtime.set_root(std::move(root), is_menu(L));
 #endif
             slot = std::move(state);
         }

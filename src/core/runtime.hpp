@@ -75,6 +75,7 @@ struct HttpRequest {
     std::string dns;               // "address[:port],..." instead of the servers of the system
     std::string ca;                // PEM, only for the tests: Lua always gets the certificates of the system
     std::string proxy;             // the environment is never used
+    bool http1 = false;            // never HTTP/2, which else is used if the server has it ( https only )
     bool public_only = false;      // refuses every address that is not on the public internet
     // A WebSocket: ws:// or wss://, no method, body, timeout and redirects. `connect_timeout_ms` is for the whole handshake,
     // `max_size` for one message. Answers: Response ( 101 ), any number of Message, Close.
@@ -141,8 +142,9 @@ public:
 #if defined(LUCID_FILES)
     // Nothing if the module is not in a game.
     bool has_files() const { return !root_.empty(); }
-    // Of tests, before anything else.
-    void set_root(std::string root);
+    // Before anything else. `everywhere`: not only data/ can be changed.
+    void set_root(std::string root, bool everywhere = false);
+    bool writes_everywhere() const { return everywhere_; }
     // Right now, after what was started before on the same files.
     files::Reply file(const files::Request &request);
     // On another thread, answered by one Result event.
@@ -212,6 +214,7 @@ private:
     std::unique_ptr<Watches> watches_;
     // Lua thread
     std::string root_;
+    bool everywhere_ = false;
     std::unique_ptr<files::Files> files_;
     std::unique_ptr<Workers> file_workers_;  // own ones: a slow disk may not hold up compression
 #endif

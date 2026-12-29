@@ -476,9 +476,10 @@ Id Runtime::run_shader(std::string request) {
 }
 
 #if defined(LUCID_FILES)
-void Runtime::set_root(std::string root) {
+void Runtime::set_root(std::string root, bool everywhere) {
     root_ = std::move(root);
-    files_ = std::make_unique<files::Files>(root_);
+    everywhere_ = everywhere;
+    files_ = std::make_unique<files::Files>(root_, everywhere);
 }
 
 files::Reply Runtime::file(const files::Request &request) { return files_->run(request, files_->enter(request)); }

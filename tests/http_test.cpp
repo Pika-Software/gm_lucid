@@ -515,6 +515,9 @@ void shutdown() {
 }
 
 int fetch(int argc, char **argv) {
+    int count = 1;            // the same request so many times at once, only the last answer is printed
+    std::size_t upload = 0;   // bytes of a body in parts
+    bool print_size = false;  // instead of the body
     HttpRequest request = to(argv[2]);
     request.timeout_ms = 8000;
     for (int i = 3; i < argc; ++i) {
@@ -528,9 +531,39 @@ int fetch(int argc, char **argv) {
         else if (name == "connect") request.connect.push_back(value);
         else if (name == "public") request.public_only = true;
         else if (name == "redirects") request.redirects = std::stoi(value);
+        else if (name == "http1") request.http1 = true;
+        else if (name == "count") count = std::stoi(value);
+        else if (name == "upload") upload = std::stoul(value);
+        else if (name == "size") print_size = true;
     }
     Runtime runtime;
-    const Result result = get(runtime, std::move(request));
+    Result result;
+    if (upload != 0) {
+        request.method = "POST";
+        request.stream = true;
+        const Id id = runtime.request(std::move(request));
+        for (std::size_t sent = 0; sent < upload; sent += 100000) runtime.send_body(id, std::string(std::min<std::size_t>(100000, upload - sent), 'u'));
+        runtime.end_body(id);
+        result = wait(runtime, id);
+    } else {
+        std::map<Id, Result> results;
+        for (int i = 0; i < count; ++i) results.emplace(runtime.request(request), Result());
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        for (int left = count; left > 0 && std::chrono::steady_clock::now() < end;) {
+            const auto event = runtime.poll();
+            if (!event) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            Result &one = results[event->id];
+            if (event->type == Type::Response) one.status = event->port, one.address = event->address;
+            else if (event->type == Type::Data) one.body += event->data;
+            else if (event->type == Type::Close) one.error = event->data, --left;
+            if (event->type == Type::Close && (left == 0 || one.status != 200)) result = one;
+            if (event->type == Type::Close && one.status != 200) break;
+        }
+    }
+    if (print_size) result.body = std::to_string(result.body.size());
     std::printf("%d|%s|%s|%s\n", result.status, result.address.c_str(), result.error.c_str(), result.body.substr(0, 200).c_str());
     return failures;
 }

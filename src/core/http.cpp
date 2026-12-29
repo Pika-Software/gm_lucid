@@ -494,7 +494,7 @@ Http::~Http() {
 
 Http::Pool *Http::pool_for(const HttpRequest &request) {
     // sockets stay for long, they may not use up the connections of requests
-    const std::string key = std::string(request.websocket ? "ws " : "") + (request.public_only ? "public " : "") + request.dns;
+    const std::string key = std::string(request.websocket ? "ws " : "") + (request.public_only ? "public " : "") + (request.http1 ? "http1 " : "") + request.dns;
     std::unique_ptr<Pool> &slot = pools_[key];
     if (slot == nullptr) {
         CURLM *multi = curl_multi_init();
@@ -571,6 +571,10 @@ void Http::start(Id id, HttpRequest request, std::shared_ptr<Link> link) {
     set(CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
     set(CURLOPT_FOLLOWLOCATION, wanted.redirects > 0 ? static_cast<long>(CURLFOLLOW_OBEYCODE) : 0L);
     set(CURLOPT_MAXREDIRS, static_cast<long>(wanted.redirects));
+    // a WebSocket needs a connection of its own
+    set(CURLOPT_HTTP_VERSION, static_cast<long>(wanted.http1 || wanted.websocket ? CURL_HTTP_VERSION_1_1 : CURL_HTTP_VERSION_2TLS));
+    // rather share a connection that is just being made than open one more
+    set(CURLOPT_PIPEWAIT, wanted.http1 || wanted.websocket || wanted.stream ? 0L : 1L);
     set(CURLOPT_PROXY, wanted.proxy.c_str());  // empty: also none of the environment
     set(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
     set(CURLOPT_TIMEOUT_MS, static_cast<long>(wanted.timeout_ms));

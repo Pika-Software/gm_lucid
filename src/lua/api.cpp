@@ -90,4 +90,39 @@ std::string load() {
     return "lua_shared has no " + missing;
 }
 
+namespace {
+
+// ILuaShared::GetLuaInterface of LUASHARED003, a changed interface gets a new name. Read from the table of functions by hand:
+// the compiler sees no class that implements an interface declared here, and may turn a virtual call of it into a jump to nowhere.
+#if defined(_WIN32)
+constexpr std::size_t kGetInterface = 6;  // one entry for the destructor
+#else
+constexpr std::size_t kGetInterface = 7;  // two entries for the destructor
+#endif
+
+void *get_interface(void *shared, unsigned char realm) {
+    void **functions = nullptr;
+    std::memcpy(&functions, shared, sizeof(functions));
+    return reinterpret_cast<void *(*)(void *, unsigned char)>(functions[kGetInterface])(shared, realm);
+}
+
+}  // namespace
+
+bool is_menu(lua_State *L) {
+    // the engine is only asked if it can matter, so a change of it can't break a server
+    lua_getfield(L, kGlobals, "MENU_DLL");
+    const bool claimed = lua_toboolean(L, -1) != 0;
+    lua_settop(L, -2);
+    if (!claimed) return false;
+    void *library = find_library();
+    if (library == nullptr) return false;
+    const auto create = reinterpret_cast<void *(*)(const char *, int *)>(find_symbol(library, "CreateInterface"));
+    void *shared = create == nullptr ? nullptr : create("LUASHARED003", nullptr);
+    void *menu = shared == nullptr ? nullptr : get_interface(shared, 2);
+    if (menu == nullptr) return false;
+    lua_State *state = nullptr;
+    std::memcpy(&state, static_cast<const char *>(menu) + sizeof(void *), sizeof(state));  // behind the table of functions
+    return state == L;
+}
+
 }  // namespace lucid::lua

@@ -50,7 +50,8 @@ struct Reply {
 
 // Returns the error for a path that is not allowed, or nothing. Looks only at the text.
 std::string check_path(std::string_view path);
-std::string check_write(std::string_view path);
+// Only data/ can be changed, or with `everywhere` the whole game folder. Never programs.
+std::string check_write(std::string_view path, bool everywhere = false);
 
 // Files of ours that are not complete yet, nobody should hear of them.
 bool is_temporary(std::string_view name);
@@ -60,7 +61,7 @@ public:
     // The most that one read returns: strings of LuaJIT end at 2 GiB.
     static constexpr std::uint64_t kMaxRead = 1024 * 1024 * 1024;
 
-    explicit Files(std::string root) : root_(std::move(root)) {}
+    explicit Files(std::string root, bool everywhere = false) : root_(std::move(root)), everywhere_(everywhere) {}
 
     // The full path of something that exists.
     std::optional<std::string> find(std::string_view path) const;
@@ -91,6 +92,7 @@ private:
     void append(const Request &request, Reply &reply) const;
 
     const std::string root_;  // ends with a slash
+    const bool everywhere_;
     std::mutex mutex_;
     std::condition_variable left_;
     std::list<Waiting> waiting_;

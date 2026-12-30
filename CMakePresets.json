@@ -17,8 +17,8 @@
         { "name": "osx64", "configurePreset": "osx64" },
         { "name": "mingw64", "configurePreset": "mingw64" },
         { "name": "bench", "configurePreset": "bench" },
-        { "name": "asan", "configurePreset": "asan", "targets": ["core_test", "codec_test", "crypto_test", "image_test", "audio_test", "http_test", "websocket_test", "server_test", "files_test", "shader_test"] },
-        { "name": "tsan", "configurePreset": "tsan", "targets": ["core_test", "codec_test", "crypto_test", "image_test", "audio_test", "http_test", "websocket_test", "server_test", "files_test", "shader_test"] },
-        { "name": "fuzz", "configurePreset": "fuzz", "targets": ["codec_fuzz", "crypto_fuzz", "image_fuzz", "audio_fuzz"] }
+        { "name": "asan", "configurePreset": "asan", "targets": ["core_test", "net_test", "codec_test", "crypto_test", "image_test", "audio_test", "http_test", "websocket_test", "server_test", "files_test", "shader_test"] },
+        { "name": "tsan", "configurePreset": "tsan", "targets": ["core_test", "net_test", "codec_test", "crypto_test", "image_test", "audio_test", "http_test", "websocket_test", "server_test", "files_test", "shader_test"] },
+        { "name": "fuzz", "configurePreset": "fuzz", "targets": ["codec_fuzz", "crypto_fuzz", "image_fuzz", "audio_fuzz", "dns_fuzz"] }
     ]
 }

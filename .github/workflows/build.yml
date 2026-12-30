@@ -58,6 +58,7 @@ jobs:
       - run: mkdir corpus && build/fuzz/codec_fuzz -max_total_time=120 -max_len=4096 -fork=4 corpus
       - run: mkdir corpus-image && build/fuzz/image_fuzz -max_total_time=120 -max_len=8192 -fork=4 corpus-image modules/vtf/tests/fixtures
       - run: mkdir corpus-audio && build/fuzz/audio_fuzz -max_total_time=120 -max_len=8192 -fork=4 corpus-audio tests/sounds
+      - run: mkdir corpus-dns && build/fuzz/dns_fuzz -max_total_time=120 -max_len=1024 -fork=4 corpus-dns
       - run: mkdir corpus-crypto && build/fuzz/crypto_fuzz -max_total_time=120 -max_len=4096 -fork=4 corpus-crypto
   module:
     needs: shadercompiler

@@ -3,6 +3,7 @@
 #include "audio.hpp"
 #include "codec.hpp"
 #include "crypto.hpp"
+#include "dns.hpp"
 #include "files.hpp"
 #include "image.hpp"
 #include "shader.hpp"
@@ -22,6 +23,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -71,21 +73,22 @@ struct ServeOptions {
 };
 
 struct Event {
-    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close, Response, Result, Message, Change, Request, Ready };
+    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close, Response, Result, Message, Change, Request, Ready, Datagram };
 
     Type type;
     Id id = 0;                   // Request: the server
     Id peer = 0;                 // Accept: id of the new connection, Request: its id
-    int port = 0;                // Connect, Accept, Response: status, Close of a WebSocket: code or 0
+    int port = 0;                // Connect, Accept, Datagram, Response: status, Close of a WebSocket: code or 0
     std::string data{};          // Data: bytes, Connect / Accept: address, Close: error or empty, Response: header lines, Result: output or error, Change: name or empty,
                                  // Ready of a scene: name of the output
     std::shared_ptr<Link> link{};  // Accept, Data, Message
     std::string url{};           // Response: after redirects, Close of a WebSocket: reason
-    std::string address{};       // Response: IP that answered
+    std::string address{};       // Response: IP that answered, Datagram: of the sender
     bool failed = false;         // Result
     std::size_t consumed = 0;    // Result of codec
     std::optional<std::string> messages{};  // Result of a shader that compiled
     std::optional<int> status{};  // Result of crypto, `data` is empty if it is not 0
+    std::shared_ptr<dns::Reply> dns{};  // Result of query_dns and lookup_dns
     audio::SoundPtr sound{};     // Result of decode_audio
     std::optional<audio::Trace> trace{};  // Result of trace_audio
     std::size_t held = 0;        // Result of a job: its share of Limits::memory
@@ -93,7 +96,7 @@ struct Event {
     std::shared_ptr<Incoming> request{};  // Request
 
     // what it adds to Link::unread, also empty messages take memory
-    std::size_t weight() const { return data.size() + (type == Type::Message ? 64 : 0); }
+    std::size_t weight() const { return data.size() + (type == Type::Message || type == Type::Datagram ? 64 : 0); }
 };
 
 // One HTTP exchange. Answers: Response, any number of Data, Close ( without error: the body is complete ).
@@ -134,6 +137,14 @@ struct ListenOptions {
     std::size_t limit = 1024;  // open connections, more are closed at once
 };
 
+struct UdpOptions {
+    std::string host;
+    int port = 0;
+    bool reuse = false;      // others can have the same port, for multicast
+    bool broadcast = false;  // sending to broadcast addresses is allowed
+    std::vector<std::string> groups;  // multicast addresses
+};
+
 struct ListenResult {
     Id id = 0;
     int port = 0;
@@ -147,7 +158,8 @@ struct Limits {
     std::uint32_t dictionary = static_cast<std::uint32_t>(-1);  // of the LZMA encoder, it takes 11 times as much memory
     std::uint64_t crypto_memory = std::uint64_t{2} << 30;  // the most that Argon2 or scrypt may take
     std::uint64_t crypto_time_ms = 0;                      // and for how long, 0 is no limit
-    bool network = false;  // makes every request HttpRequest::restricted
+    bool network = false;  // makes every request HttpRequest::restricted, DNS without own servers and without addresses at home
+    std::size_t lookups = 65536;  // DNS questions without an answer
     // Sounds: scenes at once with their voices, traces that run, meshes, triangles and bytes of decoded sounds.
     std::size_t scenes = 64, voices = 65536, traces = 1u << 20, meshes = 1u << 20;
     std::size_t triangles = static_cast<std::size_t>(-1), sounds = static_cast<std::size_t>(-1);
@@ -156,6 +168,7 @@ struct Limits {
 class Http;
 class HttpServer;
 class Watches;
+class Udp;
 
 class Runtime {
 public:
@@ -177,6 +190,10 @@ public:
 
     ListenResult listen(ListenOptions options);
     Id connect(std::string host, int port, std::uint64_t timeout_ms);
+    // Sockets with a path in the game folder, on Windows a named pipe with that name. The path of a listener has to be one that
+    // can be written, connect() takes every one that can be read. All other functions and events are the ones of TCP.
+    ListenResult listen_unix(const std::string &path, std::size_t limit);
+    Id connect_unix(const std::string &path, std::uint64_t timeout_ms);
     // `false` if the socket is not connected ( yet ) or closing.
     bool send(Id id, std::string data);
     // Sends what is queued, then closes. `abort` drops it. Both are answered by one Close event.
@@ -202,6 +219,16 @@ public:
     bool respond(Id id, Response response);
     // Turns the request into a WebSocket: Message events, send_message() and close_socket(). `false` also if it did not ask for one.
     bool accept(Id id, Response response, bool compression, std::uint64_t max_size);
+
+    // UDP: Datagram events, `close` ends it.
+    static constexpr std::size_t kMaxDatagram = 65507;
+    ListenResult open_udp(UdpOptions options);
+    // `address` is an IP. `false` if the socket is gone, the data too long or too much waits already.
+    bool send_to(Id id, const std::string &address, int port, std::string data);
+
+    // DNS, answered by one Result event. 0 if there are too many. `servers` like in HttpRequest::dns.
+    Id query_dns(std::string name, int type, std::string servers);
+    Id lookup_dns(std::string host, int family);
 
     // Runs the job on another thread, answered by one Result event. The views of `job` are not used, but the strings.
     // Throws std::system_error if there is no thread. 0 if Limits::memory is used up: poll, then try again.
@@ -247,7 +274,6 @@ public:
 
 private:
     struct Socket;
-    struct Resolve;
     struct Known {
         std::shared_ptr<Link> link;
         bool open = false;     // Lua saw it connected
@@ -271,6 +297,8 @@ private:
     const Known *usable(Id id) const;
     // Whether there is room for a job with this input.
     bool fits(std::size_t input) const;
+    // What the system calls a socket with this path.
+    std::string local_name(const std::string &path, bool listens, std::string &error) const;
     Id add_member(Id scene, Part part, std::size_t triangles = 0);
     void remove_member(Id id);
     // The event of something with sound is about to be given to Lua.
@@ -283,12 +311,14 @@ private:
     void stop_loop();
 
     // loop thread
-    Socket *open_socket(Id id, std::shared_ptr<Link> link);
+    Socket *open_socket(Id id, std::shared_ptr<Link> link, bool local = false);
     Socket *find(Id id);
     void start_reading(Socket *socket);
     void on_connection(Socket *server, int status);
     void on_read(Socket *socket, ssize_t size, const uv_buf_t *buffer);
     void connect_next(Socket *socket, std::string error);
+    void connected(Socket *socket);
+    dns::Resolver &resolver();
     void finish(Socket *socket, std::string error);
     void try_finish_linger(Socket *socket);
     void end_socket(Id id, bool abort);
@@ -326,7 +356,10 @@ private:
     std::unique_ptr<Http> http_;
     std::unique_ptr<HttpServer> server_;
     std::unique_ptr<Watches> watches_;
+    std::unique_ptr<Udp> udp_;
+    std::unique_ptr<dns::Resolver> resolver_;
     // Lua thread
+    std::unordered_set<Id> lookups_;
     std::string root_;
     files::Scope scope_ = files::Scope::WriteData;
     std::unique_ptr<files::Files> files_;

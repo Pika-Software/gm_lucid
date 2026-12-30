@@ -1,4 +1,5 @@
 #include "core/checksum.hpp"
+#include "core/net.hpp"
 #include "core/runtime.hpp"
 #include "core/server.hpp"
 #include "core/system.hpp"
@@ -29,12 +30,12 @@ namespace {
 using namespace lua;
 
 // The protocol of the `lucid` table. Raise it when Dreamwork has to know about a change.
-constexpr int kVersion = 4;
+constexpr int kVersion = 5;
 
 #if defined(LUCID_CLIENT)
 // Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
 // the player does not. Only the launch option takes the limits away, nothing that Lua can do.
-constexpr Limits kClientLimits{512u * 1024 * 1024, 1024u * 1024 * 1024, 64u * 1024 * 1024, 512u * 1024 * 1024, 120000, true,
+constexpr Limits kClientLimits{512u * 1024 * 1024, 1024u * 1024 * 1024, 64u * 1024 * 1024, 512u * 1024 * 1024, 120000, true, 256,
                                  4, 1024, 4096, 65536, 2u << 20, 512u * 1024 * 1024};
 #endif
 
@@ -56,6 +57,40 @@ const void *state_key(lua_State *L) { return lua_topointer(L, kRegistry); }
 std::mutex &runtimes_mutex() {
     static auto *mutex = new std::mutex;
     return *mutex;
+}
+
+void push_records(lua_State *L, const std::vector<dns::Record> &records) {
+    lua_createtable(L, static_cast<int>(records.size()), 0);
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        const dns::Record &record = records[i];
+        lua_createtable(L, 0, 4);
+        push(L, record.name);
+        lua_setfield(L, -2, "name");
+        lua_pushnumber(L, record.type);
+        lua_setfield(L, -2, "type");
+        lua_pushnumber(L, record.ttl);
+        lua_setfield(L, -2, "ttl");
+        push(L, record.data);
+        lua_setfield(L, -2, "data");
+        lua_rawseti(L, -2, static_cast<int>(i + 1));
+    }
+}
+
+// The rest of a result event: addresses, or code, truncated, answers, authority.
+int push_dns(lua_State *L, const dns::Reply &reply) {
+    if (!reply.addresses.empty()) {
+        lua_createtable(L, static_cast<int>(reply.addresses.size()), 0);
+        for (std::size_t i = 0; i < reply.addresses.size(); ++i) {
+            push(L, from_address(reply.addresses[i]).first);
+            lua_rawseti(L, -2, static_cast<int>(i + 1));
+        }
+        return 3;
+    }
+    lua_pushnumber(L, reply.rcode);
+    lua_pushboolean(L, reply.truncated);
+    push_records(L, reply.answers);
+    push_records(L, reply.authority);
+    return 6;
 }
 
 // type, id, ... or nothing
@@ -83,6 +118,12 @@ int poll(lua_State *L) {
         begin("data");
         push(L, event->data);
         return 3;
+    case Event::Type::Datagram:
+        begin("datagram");
+        push(L, event->data);
+        push(L, event->address);
+        lua_pushnumber(L, event->port);
+        return 5;
     case Event::Type::Message:
         begin("message");
         push(L, event->data);
@@ -112,6 +153,7 @@ int poll(lua_State *L) {
             for (const float value : *event->trace) lua_pushnumber(L, value);
             return 2 + static_cast<int>(event->trace->size());
         }
+        if (event->dns != nullptr) return push_dns(L, *event->dns);
         if (event->sound != nullptr) {
             lua_pushnumber(L, static_cast<double>(event->sound->frames()) / event->sound->rate);
             lua_pushnumber(L, event->sound->channels);
@@ -477,6 +519,30 @@ int tcp_unsent(lua_State *L) {
     return 1;
 }
 
+std::string check_name(lua_State *L, int index, const char *name) {
+    const auto text = check_string(L, index, name);
+    if (text.empty() || text.size() > 1024 || text.find('\0') != std::string_view::npos) throw Fault(std::string(name) + " is not a name");
+    return std::string(text);
+}
+
+// name, type?, servers?
+int dns_query(lua_State *L) {
+    std::string name = check_name(L, 1, "name");
+    const int type = is_none(L, 2) ? 1 : static_cast<int>(check_integer(L, 2, "type", 1, 65535));
+    std::string servers = is_none(L, 3) ? std::string() : check_name(L, 3, "servers");
+    Runtime &runtime = self<State>(L).runtime;
+    if (runtime.limits().network && !servers.empty()) throw Fault("clients use the DNS servers of the system");
+    return push_job(L, runtime.query_dns(std::move(name), type, std::move(servers)));
+}
+
+// host, family?
+int dns_lookup(lua_State *L) {
+    std::string host = check_name(L, 1, "host");
+    const int family = is_none(L, 2) ? 0 : static_cast<int>(check_integer(L, 2, "family", 4, 6));
+    if (family == 5) throw Fault("family must be 4 or 6");
+    return push_job(L, self<State>(L).runtime.lookup_dns(std::move(host), family));
+}
+
 #if !defined(LUCID_CLIENT)
 
 // The options of a server, those that are not there keep their defaults.
@@ -522,6 +588,68 @@ Response check_answer(lua_State *L, int status, int index) {
     }
     if (std::string error = check_response(response); !error.empty()) throw Fault(std::move(error));
     return response;
+}
+
+// Id and port or nil and the error.
+int push_listener(lua_State *L, const ListenResult &result) {
+    if (result.id == 0) {
+        lua_pushnil(L);
+        push(L, result.error);
+        return 2;
+    }
+    lua_pushnumber(L, result.id);
+    lua_pushnumber(L, result.port);
+    return 2;
+}
+
+// host, port, options?
+int udp_open(lua_State *L) {
+    UdpOptions options;
+    options.host = check_string(L, 1, "host");
+    options.port = static_cast<int>(check_integer(L, 2, "port", 0, 65535));
+    if (!is_none(L, 3)) {
+        if (lua_type(L, 3) != Table) throw Fault("options must be a table");
+        lua_settop(L, 3);
+        option(L, "reuse", [&](const char *) { options.reuse = lua_toboolean(L, -1) != 0; }, 3);
+        option(L, "broadcast", [&](const char *) { options.broadcast = lua_toboolean(L, -1) != 0; }, 3);
+        option(L, "groups", [&](const char *name) {
+            if (lua_type(L, -1) != Table) throw Fault("groups must be a table");
+            const std::size_t size = lua_objlen(L, 4);
+            for (std::size_t i = 1; i <= size; ++i) {
+                lua_rawgeti(L, 4, static_cast<int>(i));
+                options.groups.emplace_back(check_string(L, 5, name));
+                lua_settop(L, 4);
+            }
+        }, 3);
+    }
+    return push_listener(L, self<State>(L).runtime.open_udp(std::move(options)));
+}
+
+// id, address, port, data
+int udp_send(lua_State *L) {
+    const std::string address(check_string(L, 2, "address"));
+    const int port = static_cast<int>(check_integer(L, 3, "port", 1, 65535));
+    lua_pushboolean(L, self<State>(L).runtime.send_to(check_id(L), address, port, std::string(check_string(L, 4, "data"))));
+    return 1;
+}
+
+// path, limit?
+int unix_listen(lua_State *L) {
+    const std::string path(check_string(L, 1, "path"));
+    const auto limit = is_none(L, 2) ? std::size_t{1024} : static_cast<std::size_t>(check_integer(L, 2, "limit", 1, 65535));
+    const ListenResult result = self<State>(L).runtime.listen_unix(path, limit);
+    if (result.id == 0) return push_listener(L, result);
+    lua_pushnumber(L, result.id);
+    return 1;
+}
+
+// path, timeout?
+int unix_connect(lua_State *L) {
+    const std::string path(check_string(L, 1, "path"));
+    const double timeout = is_none(L, 2) ? 30.0 : check_number(L, 2, "timeout");
+    if (!(timeout > 0 && timeout <= 3600)) throw Fault("timeout must be from 0 to 3600 seconds");
+    lua_pushnumber(L, self<State>(L).runtime.connect_unix(path, static_cast<std::uint64_t>(timeout * 1000) + 1));
+    return 1;
 }
 
 // options
@@ -876,7 +1004,7 @@ int registry(lua_State *L) {
 }
 
 void push_library(lua_State *L, State *state) {
-    lua_createtable(L, 0, 14);
+    lua_createtable(L, 0, 17);
     lua_pushnumber(L, kVersion);
     lua_setfield(L, -2, "version");
     set_function<poll>(L, "poll", state);
@@ -946,6 +1074,21 @@ void push_library(lua_State *L, State *state) {
     set_function<tcp_unsent>(L, "unsent", state);
     lua_setfield(L, -2, "tcp");
 
+    lua_createtable(L, 0, 4);
+    set_function<udp_open>(L, "open", state);
+    set_function<udp_send>(L, "send", state);
+    set_function<tcp_abort>(L, "close", state);
+    set_function<tcp_unsent>(L, "unsent", state);
+    lua_setfield(L, -2, "udp");
+
+    // the rest is the same as for `tcp`, only if the module is in a game
+    if (state->runtime.has_files()) {
+        lua_createtable(L, 0, 2);
+        set_function<unix_listen>(L, "listen", state);
+        set_function<unix_connect>(L, "connect", state);
+        lua_setfield(L, -2, "unix");
+    }
+
     // the parts of an answer, its end and WebSockets use the functions of `http` and `ws`
     lua_createtable(L, 0, 5);
     set_function<server_listen>(L, "listen", state);
@@ -955,6 +1098,11 @@ void push_library(lua_State *L, State *state) {
     set_function<server_accept>(L, "accept", state);
     lua_setfield(L, -2, "server");
 #endif
+
+    lua_createtable(L, 0, 2);
+    set_function<dns_query>(L, "query", state);
+    set_function<dns_lookup>(L, "lookup", state);
+    lua_setfield(L, -2, "dns");
 
     lua_createtable(L, 0, 6);
     set_function<http_request>(L, "request", state);

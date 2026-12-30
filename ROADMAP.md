@@ -2,7 +2,7 @@
 
 ## Done
 
-- TCP sockets
+- TCP, UDP and Unix sockets, DNS
 - HTTP client with HTTP/2, bodies as streams
 - WebSockets
 - HTTP and WebSocket server ( server and menu )
@@ -17,12 +17,11 @@
 
 ## Next, in this order
 
-1. UDP and Unix sockets, DNS API
-2. Physics ( Jolt )
-3. WebRTC data channels
-4. Batch math, only where the data stays in C++: there is no gain for Lua tables
-5. Workshop and bytecode
-6. macOS
+1. Physics ( Jolt )
+2. WebRTC data channels
+3. Batch math, only where the data stays in C++: there is no gain for Lua tables
+4. Workshop and bytecode
+5. macOS
 
 ## Before the first release
 
@@ -34,6 +33,7 @@
 
 ## Maybe later
 
+- The public `std.audio` of Dreamwork on top of `engine.audio`, skipped for now
 - Sounds that are not decoded as a whole: long music, radio, voice chat
 - Doppler
 - Postgres, MySQL, Redis

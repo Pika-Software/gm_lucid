@@ -72,6 +72,8 @@ public:
 
     // The full path of something that exists.
     std::optional<std::string> find(std::string_view path) const;
+    // The full path of something that may not exist yet, empty if its folder does not.
+    std::string create_path(std::string_view path) const;
 
     // How much a read would return if it ran now.
     std::size_t expected(const Request &request) const;
@@ -95,7 +97,6 @@ private:
     void wait_for(Turn turn);
     void leave(Turn turn);
 
-    std::string create_path(std::string_view path) const;
     void process(const Request &request, const Workers::Stop *stop, Reply &reply) const;
     void read(const Request &request, const Workers::Stop *stop, Reply &reply) const;
     void write(const Request &request, Reply &reply) const;

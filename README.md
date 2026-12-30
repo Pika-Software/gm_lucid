@@ -33,6 +33,10 @@ Any server a player joins can run Lua on their client, so the client is a build 
 
 - Shaders: `lucid.shader.compile` turns HLSL into Direct3D 9 bytecode with vkd3d-shader, on the same threads as compression. The compiler is a library of its own because it is LGPL. It runs in a sandbox: its machine code is made of the WebAssembly module, so a broken shader can only damage the memory of its own job, see `modules/shadercompiler/README.md`. A job ends after 10 s or with 1 GiB of memory.
 
+- UDP ( `lucid.udp`, not on clients ): `open( host, port, options? )` with `reuse`, `broadcast` and multicast `groups`, then `"datagram", id, data, address, port`. A socket on `::` has IPv4 as well. What Lua does not take in time is lost, as with every UDP socket: 4 MiB wait at most.
+- Unix sockets ( `lucid.unix`, not on clients ): `listen( path )` and `connect( path )`, everything else is the same as for TCP. Only paths in the game folder: the sockets of Docker, D-Bus or an SSH agent would give Lua the whole computer. The owner of a server can put a link to another one into `data/`. The file of a program that crashed is replaced. On Windows these are named pipes, `\\.\pipe\garrysmod\<path>`.
+- DNS ( `lucid.dns` ) is c-ares: `query( name, type?, servers? )` answers with all records of any type, written as in a zone file, `lookup( host, family? )` with addresses like other programs get them, also from the `hosts` file.
+
 - HTTP is libcurl on the same loop, DNS for it c-ares. TLS is Schannel on Windows and mbedTLS elsewhere, always with a check of the certificate. HTTP/2 (nghttp2) is used if the server has it, requests to one host then share a connection. `http1 = true` turns it off for a request.
 - A request sends only the headers it was given and `Accept-Encoding: gzip, deflate`. Such bodies come decoded, `max_size` counts the decoded bytes. With an own `Accept-Encoding` or `Range` the body comes as sent.
 - A request can choose the address to connect to, the DNS servers and the proxy. `public_only` refuses private addresses after DNS and redirects.
@@ -84,14 +88,14 @@ Builds with a Nix compiler need `patchelf --remove-rpath` before they are used o
 
 ## Clients
 
-Every server that a player joins can run Lua, so the client is a build of its own without raw sockets and without a server. Its files are the ones in `data/`: nothing else can be read or changed, programs can't be written, there is no limit for the size. What it has is limited in C++, Lua can't change it:
+Every server that a player joins can run Lua, so the client is a build of its own without raw sockets ( TCP, UDP, Unix ) and without a server. Its files are the ones in `data/`: nothing else can be read or changed, programs can't be written, there is no limit for the size. What it has is limited in C++, Lua can't change it:
 
 - one job decodes at most 512 MiB, whatever `limit` asks for, pictures too
 - jobs that wait and results that nobody polled take at most 1 GiB, then `run` and `compile` return nothing until some are polled
 - Argon2 and scrypt take at most 512 MiB and 120 s for a job, elsewhere 2 GiB
 - the LZMA encoder uses dictionaries up to 64 MiB
 - HTTP and WebSockets reach public addresses. On the computer of the player and in the home network only the ports 27005, 27015 - 27030 ( games made with Source ) and 27080 - 27099 ( for local servers of developers ) are open. This is checked for the real address of every connection, so after DNS and redirects, and public addresses that belong to the computer or its IPv6 network count as local
-- DNS is the one of the system, `dns`, `proxy` and `connect` are refused
+- DNS is the one of the system, `dns`, `proxy` and `connect` are refused. `lucid.dns` leaves out addresses of the home network, refuses their reversed names and has at most 256 questions without an answer
 - at most 1024 requests and WebSockets at once
 - sounds: at most 4 scenes, 1024 voices, 4096 traces that run, 65536 meshes with 2 million triangles and 512 MiB of decoded sounds. Rays, threads and the length of the reverb are limited too
 
@@ -99,13 +103,14 @@ The launch option `-lucid_dev` takes these limits away, for developers. It is re
 
 The module for servers and the menu refuses to start in a client. `lucid.registry()` returns the registry of Lua, in every realm. `lucid.hardware()` tells the models of processor and graphics cards, the instructions, threads and the size of the memory, nothing that identifies a computer.
 
-All builds have stack protection, read-only tables of functions ( RELRO ) or Control Flow Guard. The decoders ( also of sounds ), the image converter, the meshes and the crypto jobs are fuzzed: `cmake --preset fuzz && cmake --build --preset fuzz && build/fuzz/codec_fuzz -max_total_time=60 -max_len=4096`, the same with `crypto_fuzz`, `image_fuzz` and `audio_fuzz`.
+All builds have stack protection, read-only tables of functions ( RELRO ) or Control Flow Guard. The decoders ( also of sounds ), the image converter, the meshes and the crypto jobs are fuzzed: `cmake --preset fuzz && cmake --build --preset fuzz && build/fuzz/codec_fuzz -max_total_time=60 -max_len=4096`, the same with `crypto_fuzz`, `image_fuzz`, `audio_fuzz` and `dns_fuzz`.
 
 ## Known limits
 
 - Windows does not replace a file that another program has open. Then `write` fills it in place, so that program can see a part of it.
 - Wine loses some changes when several folders are watched, and keeps a watched folder that was removed.
-- A slow DNS lookup of `lucid.tcp.connect` can delay a map change, libuv cannot cancel one that already runs. HTTP is not affected.
+- The path of a Unix socket has at most 100 characters, with the one of the game folder.
+- Names for `lucid.tcp.connect` come from DNS and the `hosts` file, not from other services of the system like mDNS.
 - HTTP/2 only with TLS, plain `http:` uses HTTP/1.1. No HTTP/3.
 - DEFLATE level 1 compresses 20 - 25 % worse than zlib, the other levels are about the same.
 - LZMA streams with `lc + lp > 4` can't be decoded. Nothing that `util.Compress` makes has them.

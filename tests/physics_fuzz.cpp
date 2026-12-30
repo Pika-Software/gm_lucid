@@ -164,7 +164,13 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *input, std::size_t siz
                 state.velocity = in.vector();
                 state.spin = in.vector();
             }
-            world->correct(number, known);
+            std::vector<State> heard;
+            if (in.byte() % 2 == 0) {
+                for (const Id id : bodies) {
+                    if (const auto state = world->find(id); state && in.byte() % 2 == 0) heard.push_back(*state);
+                }
+            }
+            world->correct(number, known, in.byte() % 2 == 0 ? 0 : in.positive(), heard);
             break;
         }
         case 18: world->tune(static_cast<Tuning>(in.byte() % 7), static_cast<double>(in.number())); break;

@@ -12,6 +12,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -543,8 +544,9 @@ struct Walker {
     float speed = 0;
     float force = 40000;
 
-    Walker(Place &in, Vector start) : place(in), at(start) {
-        BodySettings settings = ::body(box({-16, -16, 18}, {16, 16, 72.5f}), start);
+    Walker(Place &in, Vector start, float bottom = 4) : place(in), at(start) {
+        // the friction of the surface `player`
+        BodySettings settings = ::body(box({-16, -16, bottom}, {16, 16, 72.5f}, {0, 0.5f, 0.25f, 2000}), start);
         settings.mass = 80;
         settings.layers = 4;
         settings.mask = 1;
@@ -1251,9 +1253,12 @@ void correct_same() {
         story.step(tick);
     }
     wanted = story.hash();
-    CHECK(!world.correct(80, {}) && !world.correct(121, {}));
-    CHECK(world.correct(110, {}) && story.hash() == wanted);
-    CHECK(world.correct(100, states) && story.hash() == wanted);
+    CHECK(world.correct(80, {}) == Correction::Unknown && world.correct(121, {}) == Correction::Unknown);
+    CHECK(world.correct(110, {}) == Correction::Changed && story.hash() == wanted);
+    CHECK(world.correct(100, states) == Correction::Changed && story.hash() == wanted);
+    CHECK(world.correct(100, states, 0.01f) == Correction::Right && story.hash() == wanted);
+    CHECK(world.correct(101, states, 0.01f) == Correction::Changed);
+    CHECK(world.correct(100, states) == Correction::Changed && story.hash() == wanted);
     CHECK(world.contacts().empty());
 
     // one is moved away at 100, the right states bring everything back
@@ -1267,6 +1272,112 @@ void correct_same() {
 }
 
 // A player with a delay: the server gets every step `delay` ticks later, and its places come back after the same time.
+// Somebody has to hear about a sleeping one that is at another place after a correction, there is no step that tells it.
+void correct_asleep() {
+    Place place;
+    World &world = *place.world;
+    place.floor();
+    const Id crate = world.add(body(cube(16), {0, 0, 16.5f}));
+    const auto find = [&]() -> std::optional<State> {
+        std::vector<State> states;
+        world.moved(states);
+        for (const State &state : states) {
+            if (state.body == crate) return state;
+        }
+        return std::nullopt;
+    };
+    int tick = 0;
+    const auto run = [&](int count) {
+        for (; count > 0; --count) {
+            world.step(1 / 66.f, 1);
+            world.save(++tick, 64);
+        }
+    };
+    run(200);
+    const State rest = place.at(crate);
+    CHECK(rest.change == State::Change::Slept);
+
+    // only code was wrong, it sleeps since then
+    CHECK(world.place(crate, {rest.position.x + 7, rest.position.y, rest.position.z}, rest.rotation));
+    run(200);
+    CHECK(place.at(crate).change == State::Change::Slept && std::abs(place.at(crate).position.x - rest.position.x - 7) < 0.1f);
+    find();
+    CHECK(world.correct(tick - 10, {rest}, 0.01f) == Correction::Changed);
+    const std::optional<State> told = find();
+    CHECK(told && told->change == State::Change::Slept && std::abs(told->position.x - rest.position.x) < 0.001f);
+    CHECK(world.correct(tick - 5, {rest}, 0.01f) == Correction::Right);
+
+    // the same for restore()
+    world.save(tick, 1000);
+    const int before = tick;
+    CHECK(world.place(crate, {rest.position.x + 7, rest.position.y, rest.position.z}, rest.rotation));
+    for (int count = 0; count < 200; ++count) {
+        world.step(1 / 66.f, 1);
+        world.save(++tick, 1000);
+    }
+    find();
+    CHECK(world.restore(before));
+    const std::optional<State> back = find();
+    CHECK(back && std::abs(back->position.x - rest.position.x) < 0.001f);
+    CHECK(world.restore(before) && !find());
+}
+
+// Piles rest on the server, the client had them a bit different. One crate is told per tick, that must not keep the others awake.
+void correct_pile() {
+    int restless = 0, most_changed = 0, total = 0;
+    float most = 0;
+    for (int round = 0; round < 4; ++round) {
+        std::mt19937 random(static_cast<unsigned>(round));
+        const auto shift = [&] { return static_cast<float>(random() % 1000) / 1000 - 0.5f; };
+        Place there, here;
+        std::vector<Id> ids;
+        Id wall = 0;
+        for (Place *place : {&there, &here}) {
+            place->floor();
+            ids.clear();
+            for (int i = 0; i < 40; ++i) ids.push_back(place->world->add(body(cube(12), {static_cast<float>(i % 4) * 26, static_cast<float>(i / 4 % 3) * 26, 13 + static_cast<float>(i / 12) * 26})));
+            wall = place->world->add(body(cube(16), {-60, 26 + static_cast<float>(round) * 2, 17}, Kind::Kinematic));
+        }
+        for (int tick = 0; tick < 700; ++tick) {
+            for (Place *place : {&there, &here}) {
+                if (tick >= 60 && tick < 120) place->world->carry(wall, {-60 + static_cast<float>(tick - 60) * 1.5f, 26 + static_cast<float>(round) * 2, 17}, {}, 1 / 66.f);
+                if (tick == 122) place->world->place(wall, {-300, 0, 17}, {});
+                if (tick == 122 && place == &here) {
+                    for (std::size_t i = 0; i < ids.size(); i += 2) {
+                        const State state = here.at(ids[i]);
+                        here.world->place(ids[i], {state.position.x + shift(), state.position.y + shift(), state.position.z}, state.rotation);
+                    }
+                }
+                place->world->step(1 / 66.f, 1);
+            }
+            here.world->save(tick, 64);
+        }
+        std::vector<State> rest;
+        for (const Id id : ids) rest.push_back(there.at(id));
+        if (!std::all_of(rest.begin(), rest.end(), [](const State &state) { return state.change == State::Change::Slept; })) continue;
+        ++total;
+
+        int changed = 0, awake = 0;
+        for (int tick = 700; tick < 1500; ++tick) {
+            const std::size_t which = static_cast<std::size_t>(tick) % 64;
+            if (which < ids.size()) changed += here.world->correct(tick - 4, {rest[which]}, 0.01f, rest) == Correction::Changed;
+            here.world->step(1 / 66.f, 1);
+            here.world->save(tick, 64);
+        }
+        float far = 0;
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            const State state = here.at(ids[i]);
+            awake += state.change != State::Change::Slept;
+            far = std::max({far, std::abs(state.position.x - rest[i].position.x), std::abs(state.position.y - rest[i].position.y), std::abs(state.position.z - rest[i].position.z)});
+        }
+        restless += awake > 0;
+        most_changed = std::max(most_changed, changed);
+        most = std::max(most, far);
+    }
+    std::printf("    %d piles: up to %d corrections, %d never rest, %.3f units apart\n", total, most_changed, restless, most);
+    CHECK(total == 4 && restless == 0 && most < 0.02f);
+}
+
 struct Pair {
     explicit Pair(int ticks, int every) : delay(ticks), interval(every), client(here, {0, 0, 0}), server(there, {0, 0, 0}) {
         here.floor();
@@ -1286,7 +1397,8 @@ struct Pair {
             std::map<Id, Vector> before;
             for (const auto &[mine, other] : crates) before[mine] = here.at(mine).position;
             if (last.own >= 0) {
-                if (here.world->correct(last.own, last.states)) ++corrections;
+                ++count;
+                if (here.world->correct(last.own, last.states, count % 16 == 0 ? 0.01f : 0.25f) == Correction::Changed) ++corrections;
                 for (const auto &[mine, other] : crates) {
                     const Vector a = before[mine], b = here.at(mine).position;
                     worst = std::max(worst, std::hypot(a.x - b.x, a.y - b.y, a.z - b.z));
@@ -1334,7 +1446,7 @@ struct Pair {
         int arrives, own;
         std::vector<State> states;
     };
-    int delay, interval, now = 0, corrections = 0;
+    int delay, interval, now = 0, corrections = 0, count = 0;
     float worst = 0;  // how far a correction moved something
     Place here, there;
     Walker client, server;
@@ -1350,8 +1462,8 @@ void guess() {
         for (int i = 0; i < 4; ++i) pair.add(cube(20), {90, 0, 20 + static_cast<float>(i) * 40}, 30);
         pair.add(cube(20), {300, 5, 20}, 50);
         for (int i = 0; i < 260; ++i) pair.tick(i < 20 ? 0.0f : i < 160 ? 200.0f : 0.0f, [](World &, int) {});
-        std::printf("    delay %d + %d ticks, pushing: %d corrections, the largest %.2f units, %.2f apart at the end\n", delay, delay, pair.corrections, pair.worst, pair.apart());
-        CHECK(pair.corrections > 50 && pair.worst < 2 && pair.apart() < 0.5f);
+        std::printf("    delay %d + %d ticks, pushing: %d corrections in %d news, the largest %.2f units, %.2f apart at the end\n", delay, delay, pair.corrections, pair.count, pair.worst, pair.apart());
+        CHECK(pair.count > 50 && pair.corrections < 30 && pair.worst < 2 && pair.apart() < 0.5f);
 
         // somebody else kicks one on the server
         pair.worst = 0;
@@ -1362,6 +1474,30 @@ void guess() {
         }
         std::printf("    delay %d + %d ticks, a kick of somebody else: the largest %.2f units, %.2f apart at the end\n", delay, delay, pair.worst, pair.apart());
         CHECK(pair.worst > 2 && pair.worst < 60 && pair.apart() < 0.5f);
+    }
+}
+
+// Crates that are pushed slide, they do not fall over. That needs a body that starts at the feet: with 0.8 of friction on both sides
+// everything above 1.25 times the middle of a crate tips it.
+void tip() {
+    for (const float side : {0.f, 5.f, 12.f}) {
+        for (const float size : {11.f, 12.f, 16.f, 20.f, 24.f}) {
+            for (const float mass : {15.f, 40.f}) {
+                Place place;
+                place.floor();
+                Walker walker(place, {0, 0, 0});
+                BodySettings settings = body(cube(size), {80, side, size});
+                settings.mass = mass;
+                const Id crate = place.world->add(settings);
+                place.run(1);
+                float most = 0;
+                for (int i = 0; i < 66; ++i) {
+                    walker.step(200);
+                    most = std::max(most, std::abs(place.at(crate).rotation.y));
+                }
+                CHECK(most < 0.05f && place.at(crate).position.x > 80 + 100);
+            }
+        }
     }
 }
 
@@ -1385,7 +1521,7 @@ void rewind_cost() {
             story.place.world->save(tick, 8);
             story.step(tick);
         }
-        for (int i = 0; i < 20; ++i) spent(again, [&] { CHECK(story.place.world->correct(293, {})); });
+        for (int i = 0; i < 20; ++i) spent(again, [&] { CHECK(story.place.world->correct(293, {}) == Correction::Changed); });
         std::printf("  %4d bodies: save %.3f ms, restore %.3f ms, a step %.3f ms, %.0f KiB, 7 ticks again %.2f ms\n", count, save / 300, back / 50, step / 300, bytes, again / 20);
     }
 }
@@ -1449,7 +1585,7 @@ void memory() {
 
 const std::pair<const char *, void (*)()> kTests[] = {
     {"shapes", shapes}, {"fall", fall}, {"tower", tower}, {"velocity", velocity}, {"gravity", gravity}, {"weak_gravity", weak_gravity}, {"lift", lift}, {"far_away", far_away}, {"ride", ride}, {"ride_drag", ride_drag}, {"ride_ends", ride_ends}, {"follow_free", follow_free}, {"follow_push", follow_push}, {"follow_struck", follow_struck}, {"follow_taken", follow_taken}, {"parked", parked}, {"pull", pull}, {"properties", properties},
-    {"bounce", bounce}, {"fast", fast}, {"layers", layers}, {"rays", rays}, {"sweeps", sweeps}, {"limits", limits}, {"short_steps", short_steps}, {"same", same}, {"rewind_same", rewind_same}, {"rewind_changes", rewind_changes}, {"rewind_cost", rewind_cost}, {"correct_same", correct_same}, {"guess", guess},
+    {"bounce", bounce}, {"fast", fast}, {"layers", layers}, {"rays", rays}, {"sweeps", sweeps}, {"limits", limits}, {"short_steps", short_steps}, {"same", same}, {"rewind_same", rewind_same}, {"rewind_changes", rewind_changes}, {"rewind_cost", rewind_cost}, {"correct_same", correct_same}, {"correct_asleep", correct_asleep}, {"correct_pile", correct_pile}, {"guess", guess}, {"tip", tip},
 };
 
 }  // namespace

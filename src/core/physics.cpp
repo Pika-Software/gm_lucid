@@ -321,6 +321,8 @@ struct Saved {
         JPH::BodyID body;
         std::uint32_t at = 0;  // where its state starts
         JPH::Vec3 center;      // of its mass, in the shape it had
+        JPH::Vec3 position, velocity, spin;
+        JPH::Quat rotation;
     };
     std::int64_t number = 0;
     std::uint32_t change = 0;  // the ones of the world up to here are in it
@@ -1419,7 +1421,7 @@ void World::save(std::int64_t number, std::size_t most) {
     for (const JPH::BodyID &id : all) {
         const JPH::Body *body = inner.system.GetBodyLockInterfaceNoLock().TryGetBody(id);
         if (body->IsStatic()) continue;
-        saved.bodies.push_back({id, static_cast<std::uint32_t>(saved.data.size()), body->GetShape()->GetCenterOfMass()});
+        saved.bodies.push_back({id, static_cast<std::uint32_t>(saved.data.size()), body->GetShape()->GetCenterOfMass(), JPH::Vec3(body->GetPosition()), body->GetLinearVelocity(), body->GetAngularVelocity(), body->GetRotation()});
         inner.system.SaveBodyState(*body, recorder);
     }
     saved.contacts = saved.data.size();
@@ -1446,10 +1448,13 @@ bool World::restore(std::int64_t number) {
     inner.merge(inner.changed, inner.active);
     inner.merge(inner.changed, inner.awake());
 
+    // one that sleeps now and slept there, no list of awake ones has it
+    std::vector<JPH::BodyID> elsewhere;
     for (const Saved::Entry &entry : saved.bodies) {
         if (!same_body(entry.body)) continue;
         JPH::Body *body = inner.system.GetBodyLockInterfaceNoLock().TryGetBody(entry.body);
         if (body->IsStatic()) continue;  // frozen since then
+        if (body->GetPosition() != entry.position || body->GetRotation() != entry.rotation) elsewhere.push_back(entry.body);
         Recorder recorder(saved.data, entry.at);
         inner.system.RestoreBodyState(*body, recorder);
         body->GetMotionProperties()->ClampLinearVelocity();
@@ -1459,6 +1464,9 @@ bool World::restore(std::int64_t number) {
             inner.bodies().SetPosition(entry.body, body->GetCenterOfMassPosition() - body->GetRotation() * entry.center, JPH::EActivation::DontActivate);
         }
     }
+
+    std::sort(elsewhere.begin(), elsewhere.end());
+    inner.merge(inner.changed, elsewhere);
 
     // the parts of a new shape have other numbers
     class Known final : public JPH::StateRecorderFilter {
@@ -1522,23 +1530,45 @@ bool World::restore(std::int64_t number) {
     return true;
 }
 
-bool World::correct(std::int64_t number, const std::vector<State> &states) {
+Correction World::correct(std::int64_t number, const std::vector<State> &states, float tolerance, const std::vector<State> &heard) {
     Inner &inner = *inner_;
+    const auto start = std::find_if(inner.saved.begin(), inner.saved.end(), [number](const Saved &entry) { return entry.number == number; });
+    if (start == inner.saved.end()) return Correction::Unknown;
+    const float far = tolerance / kMeter, fast = far * 20, turned = tolerance * 0.05f, turning = turned * 20;
+    const auto is_right = [&](const State &state) {
+        const auto entry = std::find_if(start->bodies.begin(), start->bodies.end(), [&](const Saved::Entry &known) { return known.body.GetIndexAndSequenceNumber() + 1 == state.body; });
+        if (entry == start->bodies.end()) return true;  // it is newer, nothing can be compared
+        const bool is_asleep = state.change == State::Change::Slept;
+        const JPH::Vec3 velocity = is_asleep ? JPH::Vec3::sZero() : meters(state.velocity), spin = is_asleep ? JPH::Vec3::sZero() : plain(state.spin);
+        const JPH::Quat turn = quat(state.rotation) * entry->rotation.Conjugated();
+        return meters(state.position).IsClose(entry->position, far * far) && 2 * turn.GetXYZ().Length() <= turned && velocity.IsClose(entry->velocity, fast * fast) && spin.IsClose(entry->spin, turning * turning);
+    };
+    if (tolerance > 0 && std::all_of(states.begin(), states.end(), is_right)) return Correction::Right;
     std::vector<std::pair<std::int64_t, std::vector<Input>>> story;
     for (Saved &entry : inner.saved) {
         if (entry.number < number) continue;
-        if (entry.is_cut || (story.empty() && entry.number != number)) return false;
+        if (entry.is_cut) return Correction::Unknown;
         story.emplace_back(entry.number, entry.inputs);
     }
-    if (story.empty()) return false;
     const std::size_t most = inner.most_saved;
+
+    std::vector<State> wanted = states;
+    for (const State &state : heard) {
+        const auto same = [&](const State &other) { return other.body == state.body; };
+        const auto entry = std::find_if(start->bodies.begin(), start->bodies.end(), [&](const Saved::Entry &known) { return known.body.GetIndexAndSequenceNumber() + 1 == state.body; });
+        if (entry == start->bodies.end() || std::any_of(states.begin(), states.end(), same)) continue;
+        constexpr float kNear = 2 / kMeter, kSlow = 20 / kMeter;
+        if (!meters(state.position).IsClose(entry->position, kNear * kNear) || !entry->velocity.IsNearZero(kSlow * kSlow)) continue;
+        wanted.push_back(state);
+        wanted.back().change = State::Change::Slept;
+    }
 
     // what came later has no past
     std::vector<std::uint8_t> data;
     std::vector<std::pair<JPH::BodyID, std::size_t>> later;  // where its state starts
     JPH::BodyIDVector all;
     inner.system.GetBodies(all);
-    const std::uint32_t change = std::find_if(inner.saved.begin(), inner.saved.end(), [number](const Saved &entry) { return entry.number == number; })->change;
+    const std::uint32_t change = start->change;
     Recorder recorder(data);
     for (const JPH::BodyID &id : all) {
         const JPH::Body *body = inner.system.GetBodyLockInterfaceNoLock().TryGetBody(id);
@@ -1547,27 +1577,35 @@ bool World::correct(std::int64_t number, const std::vector<State> &states) {
         inner.system.SaveBodyState(*body, recorder);
     }
 
-    if (!restore(number)) return false;
+    restore(number);
     const auto find_known = [&](Id id) -> JPH::Body * {
         JPH::Body *body = inner.find_dynamic(id);
         const auto drive = inner.drives.find(id);
         return body == nullptr || (drive != inner.drives.end() && drive->second.follows) || inner.changes[body->GetID().GetIndex()].added > change ? nullptr : body;
     };
     // what is right already keeps its bits. A state sent as units is not exactly the same
-    constexpr float kSame = 1e-10f;
-    for (const State &state : states) {
+    constexpr float kSame = 1e-10f, kStays = 1 / kMeter;
+    std::vector<JPH::BodyID> elsewhere;
+    for (const State &state : wanted) {
         JPH::Body *body = find_known(state.body);
         if (body == nullptr) continue;
         const JPH::Vec3 position = meters(state.position);
         const JPH::Quat rotation = quat(state.rotation);
         if (position.IsClose(JPH::Vec3(body->GetPosition()), kSame) && rotation.IsClose(body->GetRotation(), kSame)) continue;
+        elsewhere.push_back(body->GetID());
         const JPH::AABox before = body->GetWorldSpaceBounds();
         inner.bodies().SetPositionAndRotation(body->GetID(), position, rotation, JPH::EActivation::DontActivate);
+        // what lies on it still does. Woken by every small repair a pile would never sleep
+        if (state.change == State::Change::Slept && before.GetCenter().IsClose(body->GetWorldSpaceBounds().GetCenter(), kStays * kStays)) continue;
         inner.wake_around(before);
         inner.wake_around(body->GetWorldSpaceBounds());
     }
+    std::sort(elsewhere.begin(), elsewhere.end());
+    elsewhere.erase(std::unique(elsewhere.begin(), elsewhere.end()), elsewhere.end());
+    inner.merge(inner.changed, elsewhere);
+
     // after all places: they wake each other
-    for (const State &state : states) {
+    for (const State &state : wanted) {
         JPH::Body *body = find_known(state.body);
         if (body == nullptr) continue;
         if (state.change == State::Change::Slept) {
@@ -1609,7 +1647,7 @@ bool World::correct(std::int64_t number, const std::vector<State> &states) {
     inner.active = inner.awake();
     inner.merge(inner.changed, inner.active);
     inner.listener.contacts.clear();
-    return true;
+    return Correction::Changed;
 }
 
 std::size_t World::saved() const {

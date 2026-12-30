@@ -145,6 +145,12 @@ struct Step {
     bool overflow = false;  // too many contacts at once, things fall through each other
 };
 
+enum class Correction : std::uint8_t {
+    Unknown,  // no such number, or too much happened since then
+    Right,    // nothing to do
+    Changed,
+};
+
 struct Filter {
     std::uint32_t mask = ~0u;
     std::vector<Id> ignored{};
@@ -219,8 +225,10 @@ public:
     bool restore(std::int64_t number);
     // Goes back to the number, takes over better known places, speeds and rest ( like find() tells them ), and repeats everything since then:
     // step(), place(), carry(), follow(), wake(), sleep(), speeds, pushes and forces. All later numbers are saved again. New bodies stay as
-    // they are now, contacts() has nothing from the past. `false` without this number or if too much happened since then.
-    bool correct(std::int64_t number, const std::vector<State> &states);
+    // they are now, contacts() has nothing from the past. Nothing happens if all places were right up to the tolerance in units, speeds up to
+    // 20 times as much per second. `heard` is where others rested when they were last heard of: if something was wrong they go back there in
+    // the same go, if they were slow and near. A pile that is repaired one by one pushes itself apart again and again.
+    Correction correct(std::int64_t number, const std::vector<State> &states, float tolerance = 0, const std::vector<State> &heard = {});
     std::size_t saved() const;  // bytes of all numbers
 
     // The nearest hit on the way from `from` to `from + way`.

@@ -31,7 +31,7 @@ namespace {
 using namespace lua;
 
 // The protocol of the `lucid` table. Raise it when Dreamwork has to know about a change.
-constexpr int kVersion = 9;
+constexpr int kVersion = 10;
 
 #if defined(LUCID_CLIENT)
 // Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
@@ -1283,14 +1283,17 @@ int physics_restore(lua_State *L) {
     return 1;
 }
 
-// world, number, numbers, how many bodies -> is it known. The numbers are like the ones of moved()
+// world, number, numbers, how many bodies, tolerance? -> did something change, nothing without the number. The numbers are like the ones of moved(),
+// `2` is one that rested there when it was last heard of
 int physics_correct(lua_State *L) {
     physics::World &world = check_world(L);
     const auto number = static_cast<std::int64_t>(check_integer(L, 2, "number", 0, 9007199254740991));
     if (lua_type(L, 3) != Table) throw Fault("numbers must be a table");
     const auto count = static_cast<int>(check_integer(L, 4, "count", 0, 65536));
+    const auto tolerance = is_none(L, 5) ? 0.0f : static_cast<float>(check_number(L, 5, "tolerance"));
+    if (!(tolerance >= 0 && tolerance <= 1000)) throw Fault("tolerance must be between 0 and 1000");
     lua_settop(L, 4);
-    std::vector<physics::State> states(static_cast<std::size_t>(count));
+    std::vector<physics::State> states, heard;
     int at = 0;
     const auto next = [&] {
         lua_rawgeti(L, 3, ++at);
@@ -1302,19 +1305,24 @@ int physics_correct(lua_State *L) {
         const float x = next(), y = next(), z = next();
         return physics::Vector{x, y, z};
     };
-    for (physics::State &state : states) {
+    for (int index = 0; index < count; ++index) {
+        physics::State state;
         lua_rawgeti(L, 3, ++at);
         state.body = check_id(L, 5, "numbers");
         lua_settop(L, 4);
-        state.change = next() == 0 ? physics::State::Change::Moved : physics::State::Change::Slept;
+        const float change = next();
+        state.change = change == 0 ? physics::State::Change::Moved : physics::State::Change::Slept;
         state.position = next_vector();
         const float w = next(), x = next(), y = next(), z = next();
         state.rotation = {x, y, z, w};
         state.velocity = next_vector();
         state.spin = next_vector();
         if (!physics::is_usable(state.position) || !physics::is_usable(state.rotation) || !physics::is_usable(state.velocity) || !physics::is_usable(state.spin)) throw Fault("numbers are not usable");
+        (change == 2 ? heard : states).push_back(state);
     }
-    lua_pushboolean(L, world.correct(number, states));
+    const physics::Correction result = world.correct(number, states, tolerance, heard);
+    if (result == physics::Correction::Unknown) return 0;
+    lua_pushboolean(L, result == physics::Correction::Changed);
     return 1;
 }
 

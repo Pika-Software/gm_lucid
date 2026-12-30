@@ -53,20 +53,21 @@ Steps:
 - [x] Benchmark against the physics of the engine
 - [x] Core: worlds, shapes, bodies, rays and sweeps, limits, fuzzer. `lucid.physics`
 - [x] Scenes of Dreamwork on it, `std/ecs/physics_lucid.lua`: ground of levels, displacements, props, holes, edits. Ground is loaded in groups around awake bodies. Bodies that sleep for 5 seconds are parked: they are walls until something comes near, 5 seconds later their ground goes too
-- [x] The body of a player, `lucid.physics.follow`, `Body:follow`: a body with a mass that goes where the movement code says. The masses and speeds of both decide what a push or a hit does, `push_force` only limits the legs. The movement returns how much of a hit it took, else the body runs ahead of the player. The ground, walls and lifts stop the player in the movement code, not here. The body starts at the height of a step, so crates of 20 to 24 units tip over instead of sliding
+- [x] The body of a player, `lucid.physics.follow`, `Body:follow`: a body with a mass that goes where the movement code says. The masses and speeds of both decide what a push or a hit does, `push_force` only limits the legs. The movement returns how much of a hit it took, else the body runs ahead of the player. The ground, walls and lifts stop the player in the movement code, not here. It starts 4 units above the feet: with the 0.8 of friction most surfaces have, everything above 1.25 times the middle of a crate tips it instead of pushing it
 - [ ] Rising ground that pushes, the weight of a player on what they stand on
 - [ ] The old pushing of `source_movement` ( `push`, the smaller `Shadow` ) is only for servers without `lucid`
 - [ ] Portals: `PhysicsSystem::SetSimCollideBodyVsBody` replaces the collision of two bodies, so a wall can be open only inside of the frame. Stacks across a portal first, they are the hard case
 - [x] Going back in time: `lucid.physics.save` and `restore`. The same steps after it give the same bits. What code changed since then stays. 200 bodies: 0.05 ms to save, 0.04 ms to go back, 66 KiB
 - [x] Clients simulate the bodies they created themselves ( debris, casings ), the ones of the server are like lifts for them
 - [x] Core of the guessing, `lucid.physics.correct`: the world logs what was done to it since the last `save`. `correct` goes back to a number, takes over the places of the server and does everything again. In a test with two worlds and a delay of 120 / 212 ms there and back, a player who pushes a tower of crates is corrected by 0.36 / 1.25 units at most, and a kick of somebody else is taken over without a rest. 7 ticks again: 0.25 ms for 50 bodies, 2 ms for 200, 24 ms for 1000, so only what is near may be guessed
-- [ ] Clients guess the bodies of the server around the player ( idea of the owner, 2026-12-30 ), what is left is in Dreamwork:
-  - The player is moved by the client and sent to the server, so only the things around are ever wrong. The body of the player follows it in the world of the client like on the server
-  - The server sends place, rotation, speed and spin together, a few times per second instead of in every tick, and for every client which of its ticks the server had at that time. Without that nobody knows with which own step a crate has to be compared
-  - The client saves every tick. If the place of the server differs too much from the saved one, it goes back, takes the state of the server and repeats the steps with the recorded places of the player. The drawn place slides to the new one, `ecs_views.correct` does that already
-  - Not guessed: what code of the server moved in the last ticks ( `moveTo`, `setVelocity`, a changed `Transform` ) or what follows another player. The server marks it, there it is a lift as today
-  - Other players push with the place that `ecs/prediction.lua` guesses
-  - Only bodies near the player, the rest is drawn late as today and costs nothing
+- [x] Clients guess the bodies of the server around the player ( idea of the owner, 2026-12-30 ), `std/ecs/body_sync.lua`:
+  - The player is moved by the client and sent to the server, so only the things around are ever wrong. The body of the player follows it in the world of the client like on the server, over the same places: the client sends its path, the server plays one tick of it per tick
+  - News: place, rotation, speed and spin of what moves within 384 units of the player, every 4 ticks, with the tick of the client the server had at that time. The client saves every tick. If the server was more than 0.25 units elsewhere it goes back, takes the state of the server and repeats the ticks since then. The drawn place slides to the new one
+  - Resync ( owner ): every 64 ticks also what rests, right up to 0.01 units. It repairs what lost messages left behind. Each body has its own tick for it, one message with all of them would not fit
+  - What rests goes back together with everything that rests around it. Repaired one by one, a pile pushes itself apart again and again and never sleeps
+  - Not guessed: bodies that code pulls somewhere ( `moveTo` ), walkers, what lies on something that moves without a body
+  - In game, 40 crates and a player who walks into them: 0.6 ms per tick on the client. Also right with 100 ms of lag and with 30 % loss
+- [ ] Guessing, open: the `Transform` of a guessed body is still sent as well, that can be saved. A second player who pushes was not tested yet
 - [ ] Joints, ragdolls, vehicles, floating
 
 Benchmark, boxes of 40 units on a flat floor, one thread, Ryzen 5900X, `dw-tests/gmod/lucid/bench_physics.lua` ( mean of the first 200 ticks ):

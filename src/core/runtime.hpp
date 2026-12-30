@@ -167,6 +167,7 @@ struct Limits {
     std::size_t triangles = static_cast<std::size_t>(-1), sounds = static_cast<std::size_t>(-1);
     // Physics: worlds at once, bodies that all of them can have together, bytes of shapes that are in use.
     std::size_t worlds = 64, bodies = 1u << 19, shapes = static_cast<std::size_t>(-1);
+    std::size_t lights = 16;  // scenes for baked light
 };
 
 class Http;
@@ -286,6 +287,13 @@ public:
     bool close_world(Id world);
     physics::World *find_world(Id world) const;
 
+    // Scenes for baked light, 0 if there are too many. Changes and questions are jobs that are answered by one Result event, 0 like run() or
+    // without such a scene. A question that has to see a change must wait for its answer.
+    Id open_light();
+    bool close_light(Id scene);
+    Id change_light(Id scene, std::string_view records);
+    Id bake_light(Id scene, std::string_view samples);
+
     std::optional<Event> poll();
 
 private:
@@ -378,6 +386,9 @@ private:
     std::unique_ptr<physics::Engine> physics_;  // before the worlds, they need it to the end
     std::unordered_map<Id, Place> worlds_;
     std::size_t world_bodies_ = 0;
+
+    struct LightScene;
+    std::unordered_map<Id, std::shared_ptr<LightScene>> lights_;
 
     // loop thread
     std::unordered_map<Id, Socket *> sockets_;

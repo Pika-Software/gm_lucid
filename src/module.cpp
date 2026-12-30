@@ -31,7 +31,7 @@ namespace {
 using namespace lua;
 
 // The protocol of the `lucid` table. Raise it when Dreamwork has to know about a change.
-constexpr int kVersion = 10;
+constexpr int kVersion = 11;
 
 #if defined(LUCID_CLIENT)
 // Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
@@ -978,6 +978,26 @@ physics::ShapeJob check_shape(lua_State *L) {
     return job;
 }
 
+// -> scene
+int light_open(lua_State *L) { return push_job(L, self<State>(L).runtime.open_light()); }
+
+int light_close(lua_State *L) {
+    lua_pushboolean(L, self<State>(L).runtime.close_light(check_id(L, 1, "scene")));
+    return 1;
+}
+
+// scene, records
+int light_change(lua_State *L) {
+    const Id scene = check_id(L, 1, "scene");
+    return push_job(L, self<State>(L).runtime.change_light(scene, check_string(L, 2, "records")));
+}
+
+// scene, pixels
+int light_bake(lua_State *L) {
+    const Id scene = check_id(L, 1, "scene");
+    return push_job(L, self<State>(L).runtime.bake_light(scene, check_string(L, 2, "pixels")));
+}
+
 // options -> shape, volume, radius or nil, error
 int physics_shape(lua_State *L) {
     std::string error;
@@ -1544,6 +1564,13 @@ void push_library(lua_State *L, State *state) {
     lua_createtable(L, 0, 1);
     set_function<image_convert>(L, "convert", state);
     lua_setfield(L, -2, "image");
+
+    lua_createtable(L, 0, 4);
+    set_function<light_open>(L, "open", state);
+    set_function<light_close>(L, "close", state);
+    set_function<light_change>(L, "change", state);
+    set_function<light_bake>(L, "bake", state);
+    lua_setfield(L, -2, "light");
 
     lua_createtable(L, 0, 16);
     set_function<audio_open>(L, "open", state);

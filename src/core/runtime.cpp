@@ -132,6 +132,7 @@ Runtime::Runtime() : read_buffer_(64 * 1024) {
 
 Runtime::~Runtime() {
     scenes_.clear();
+    while (!lights_.empty()) close_light(lights_.begin()->first);  // ends its jobs
     workers_.reset();  // jobs emit events, the loop still has to be there
     file_workers_.reset();  // everything is written
     if (!loop_ready_) return;

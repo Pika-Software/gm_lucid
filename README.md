@@ -38,6 +38,7 @@ Any server a player joins can run Lua on their client, so the client is a build 
 - Crypto: `lucid.crypto.process` right now or `lucid.crypto.run` on the same threads: Argon2, scrypt, AES-GCM and AES-CBC, X25519, Ed25519 and RSA. It is the C code of `modules/crypto` with the same input, output and status codes, plus AES-NI, PCLMULQDQ, AVX2 and 64-bit RSA where the processor has them. The sandbox of WebAssembly is missing here, so every length is checked against the input before a job starts. Copies of the input and the memory of a job are wiped. Argon2 and scrypt end early when the Lua state ends, the search for an RSA key can't: it takes up to a few seconds with 4096 bits.
 - Checksums: Adler-32, Fletcher, any CRC of 8, 16 or 32 bits and XXH3.
 
+- Baked light: `lucid.light.open()` makes a scene, `lucid.light.change( scene, records )` adds, replaces and removes parts of it, lamps, the 3D skybox and options, `lucid.light.bake( scene, pixels )` returns the light of lightmap pixels like `vrad`: lamps, the sun with soft edges, the sky and bounces. Both run on the same threads and answer with `"result", id, output, 0` or `"result", id, nil, error`, `lucid.light.close( scene )` ends its jobs early. The bytes are described in `src/core/light.hpp`. It is the code of `modules/lightcompiler`.
 - Shaders: `lucid.shader.compile` turns HLSL into Direct3D 9 bytecode with vkd3d-shader, on the same threads as compression. The compiler is a library of its own because it is LGPL. It runs in a sandbox: its machine code is made of the WebAssembly module, so a broken shader can only damage the memory of its own job, see `modules/shadercompiler/README.md`. A job ends after 10 s or with 1 GiB of memory.
 
 - UDP ( `lucid.udp`, not on clients ): `open( host, port, options? )` with `reuse`, `broadcast` and multicast `groups`, then `"datagram", id, data, address, port`. A socket on `::` has IPv4 as well. What Lua does not take in time is lost, as with every UDP socket: 4 MiB wait at most.
@@ -69,6 +70,7 @@ Most players have no binary modules, so Dreamwork runs the same work as WebAssem
 | --- | --- | --- |
 | `modules/compress` | `compress.wasm`, `.aot` | DEFLATE, LZ4, LZMA, LZW |
 | `modules/crypto` | `crypto.wasm`, `.aot` | Argon2, scrypt, AES, X25519, Ed25519, RSA |
+| `modules/lightcompiler` | `lightcompiler.wasm`, `.aot` | baked light: lamps, sun, sky and bounces |
 | `modules/procedural` | `procedural.wasm` | noise and scatter |
 | `modules/shadercompiler` | `vkd3d-shader.wasm` | HLSL compiler, `lucid_shader` is made of it |
 | `modules/steamaudio` | `steam_audio_gmod.wasm`, `steam_audio_native.wasm` | Steam Audio |

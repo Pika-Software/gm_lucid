@@ -7,7 +7,7 @@
 - WebSockets
 - HTTP and WebSocket server ( server and menu )
 - Compression and checksums
-- Crypto: Argon2, scrypt, AES, X25519, Ed25519, RSA. Dreamwork uses it once its crypto files are committed and `modules/worklet/crypto.lua` is loaded.
+- Crypto: Argon2, scrypt, AES, X25519, Ed25519, RSA. Dreamwork uses it once its crypto files are committed and `modules/worklets/crypto.lua` is loaded.
 - VTF, PNG, JPEG, GIF and WebP to each other
 - Steam Audio with a mixer, decoders and the output to the sound card. Dreamwork only has the internal `engine.audio`, the public API is not designed yet.
 - Shader compiler
@@ -17,7 +17,7 @@
 
 ## Next, in this order
 
-1. Physics ( Jolt ), see "Physics" below
+1. Light compiler, see "Light" below, then the rest of the physics ( Jolt ), see "Physics" below
 2. WebRTC data channels
 3. Batch math, only where the data stays in C++: there is no gain for Lua tables
 4. Workshop and bytecode
@@ -37,6 +37,20 @@
 - Sounds that are not decoded as a whole: long music, radio, voice chat
 - Doppler
 - Postgres, MySQL, Redis
+
+## Light
+
+A new light compiler for levels of Dreamwork that change: `src/core/light.cpp`, native as `lucid.light` and as `modules/lightcompiler`. The plan of the whole thing is step 8 of the scene plan of Dreamwork.
+
+- Every client bakes for itself, only around itself. 20000 pixels with 64 rays each are 0.5 s of one thread, or 1.3 s as WebAssembly. Sending the light would cost more, and the server has no use for it
+- One job should be about 100000 rays: 24 to 39 ms natively, 32 to 100 ms as WebAssembly without SIMD
+- `vrad` traces against whole opaque brushes, displacements and static props, not against faces. Spots have the cosine to their axis as another factor, the engine leaves that out for models. A ray that reaches the sky goes on in the 3D skybox
+- Styles have layers of their own in a map, and only style 0 has bounces. In `gm_construct` the sun has style 33, so its layer is the direct light alone: the middle of ours against it is 1.005. All light together: 98.8 % of the pixels of `gm_flatgrass` within 5 %, the middle of `gm_construct` is 1.03 without its static props
+
+- [x] Rays, lamps, sun, sky, 3D skybox, bounces, limits, fuzzer
+- [ ] Used by Dreamwork
+- [ ] Smooth normals and the average over a pixel at the border of a shadow, `vrad` has both
+- [ ] Rays in packets with SIMD, only if it is too slow
 
 ## Physics
 

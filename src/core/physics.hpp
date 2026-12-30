@@ -181,7 +181,7 @@ public:
     bool set_shape(Id body, ShapePtr shape);
     // Puts it there, without a way.
     bool place(Id body, const Vector &position, const Rotation &rotation);
-    // Kinematic: is there after this time, 0 is the next step.
+    // Kinematic: is there after this time, 0 is the next step. Faster than 500 m/s it jumps, without a way.
     bool carry(Id body, const Vector &position, const Rotation &rotation, float seconds);
     // Dynamic
     bool set_velocity(Id body, const Vector &velocity);
@@ -204,11 +204,20 @@ public:
     // Wakes everything that touches the box.
     void wake(const Vector &mins, const Vector &maxs);
 
-    // `parts` steps with an equal part of the time.
+    // `parts` steps with an equal part of the time. Less than 0.1 ms does nothing.
     Step step(float seconds, int parts);
-    // Of the last step, sorted by body.
-    void moved(std::vector<State> &out) const;
+    // Everything that moved since the last call, sorted by body. The same again without a step in between.
+    void moved(std::vector<State> &out);
+    // Of the last step.
     const std::vector<Contact> &contacts() const;
+
+    // Keeps how everything moves right now under this number, to repeat the steps since then with better knowledge. Later numbers are
+    // forgotten, and the oldest ones above `most`.
+    void save(std::int64_t number, std::size_t most);
+    // Brings back places, speeds, rest and what the solver knows: the same steps give the same bits again. What code changed since then
+    // stays: properties, shapes, gravity, targets of pull(), new and removed bodies. New ones stay where they are. `false` without this number.
+    bool restore(std::int64_t number);
+    std::size_t saved() const;  // bytes of all numbers
 
     // The nearest hit on the way from `from` to `from + way`.
     std::optional<Hit> ray(const Vector &from, const Vector &way, const Filter &filter) const;

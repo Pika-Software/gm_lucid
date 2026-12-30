@@ -92,7 +92,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *input, std::size_t siz
     std::vector<State> states;
     int steps = 0;
     while (!in.empty()) {
-        const std::uint8_t what = in.byte() % 24;
+        const std::uint8_t what = in.byte() % 26;
         const Id body = bodies[in.byte() % bodies.size()];
         const ShapePtr shape = shapes.empty() ? nullptr : shapes[in.byte() % shapes.size()];
         const Filter filter{what % 2 == 0 ? ~0u : in.byte(), {body}};
@@ -151,6 +151,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *input, std::size_t siz
             else if (in.byte() % 2 == 0) world->wake(body);
             else world->sleep(body);
             break;
+        case 24: world->save(in.byte() % 8, 1 + in.byte() % 4); break;
+        case 25: world->restore(in.byte() % 8); break;
         case 18: world->tune(static_cast<Tuning>(in.byte() % 7), static_cast<double>(in.number())); break;
         case 19: check(world->ray(in.vector(), in.vector(), filter), *world); break;
         case 20:
@@ -167,7 +169,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *input, std::size_t siz
             world->step(what == 22 ? 1.0f / 66 : in.positive(), 1 + in.byte() % 3);
             world->moved(states);
             for (const State &state : states) {
-                if (state.change != State::Change::Lost && (!is_usable(state.position) || !is_usable(state.rotation) || !is_usable(state.velocity))) std::abort();
+                if (state.change != State::Change::Lost && (!is_usable(state.position) || !is_usable(state.rotation) || !is_usable(state.velocity) || !is_usable(state.spin))) std::abort();
             }
             for (const Contact &contact : world->contacts()) {
                 if (!std::isfinite(contact.speed + contact.position.x + contact.normal.x)) std::abort();

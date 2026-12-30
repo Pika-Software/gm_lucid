@@ -29,6 +29,7 @@
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/StateRecorder.h>
 #include <Jolt/RegisterTypes.h>
 
 #include <algorithm>
@@ -36,6 +37,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -50,6 +52,7 @@ constexpr float kMeter = 39.3700787f;    // units
 constexpr float kFar = 4.0e6f;           // units, about 100 km: a body that gets there is lost
 constexpr float kMostSpeed = 500;        // meters per second, more is not possible for Jolt
 constexpr float kMostForce = 1e12f;
+constexpr float kShortest = 1e-4f;       // seconds of a step: ways get divided by it
 constexpr float kMostChange = 1e7f;      // of a speed or a spin in one second, more overflows
 constexpr std::size_t kMostContacts = 65536;  // in one step that are told
 constexpr std::int32_t kMostCorners = 1024;   // of one piece, inner ones too
@@ -270,6 +273,50 @@ struct Drive {
     JPH::Vec3 taken = JPH::Vec3::sZero();  // for one step
 
     bool empty() const { return !gravity && !pushed && !pulled && !carried && !follows; }
+};
+
+// What the solver knows, in memory that is used again.
+class Recorder final : public JPH::StateRecorder {
+public:
+    explicit Recorder(std::vector<std::uint8_t> &data, std::size_t at = 0) : data_(data), at_(at) {}
+    void ReadBytes(void *out, std::size_t size) override {
+        if (size > data_.size() - at_) {
+            failed_ = true;
+            std::memset(out, 0, size);
+            return;
+        }
+        std::memcpy(out, data_.data() + at_, size);
+        at_ += size;
+    }
+    void WriteBytes(const void *in, std::size_t size) override {
+        const auto *bytes = static_cast<const std::uint8_t *>(in);
+        data_.insert(data_.end(), bytes, bytes + size);
+    }
+    bool IsEOF() const override { return at_ >= data_.size(); }
+    bool IsFailed() const override { return failed_; }
+
+private:
+    std::vector<std::uint8_t> &data_;
+    std::size_t at_;
+    bool failed_ = false;
+};
+
+// One number of save().
+struct Saved {
+    struct Entry {
+        JPH::BodyID body;
+        std::uint32_t at = 0;  // where its state starts
+        JPH::Vec3 center;      // of its mass, in the shape it had
+    };
+    std::int64_t number = 0;
+    std::uint32_t change = 0;  // the ones of the world up to here are in it
+    std::vector<Entry> bodies{};
+    std::size_t contacts = 0;  // where they start
+    std::vector<std::uint8_t> data{};
+    std::vector<std::pair<Id, Drive>> drives{};
+    std::vector<JPH::BodyID> active{};
+
+    std::size_t size() const { return data.size() + bodies.size() * sizeof(Entry) + drives.size() * sizeof(std::pair<Id, Drive>) + active.size() * sizeof(JPH::BodyID); }
 };
 
 // So fast that it can still stop there with this acceleration.
@@ -671,6 +718,31 @@ struct World::Inner {
     void hold(const JPH::BodyID &id, ShapePtr shape) {
         if (shapes.size() <= id.GetIndex()) shapes.resize(id.GetIndex() + 1);
         shapes[id.GetIndex()] = std::move(shape);
+        if (changes.size() <= id.GetIndex()) changes.resize(id.GetIndex() + 1);
+        changes[id.GetIndex()].shape = ++change;
+    }
+
+    void merge(std::vector<JPH::BodyID> &list, const std::vector<JPH::BodyID> &more) {
+        if (more.empty()) return;
+        merged.clear();
+        std::set_union(list.begin(), list.end(), more.begin(), more.end(), std::back_inserter(merged));
+        std::swap(list, merged);
+    }
+
+    // The next step or restore() starts a new list if somebody has the last one.
+    void begin_moved() {
+        if (!is_read) return;
+        is_read = false;
+        changed.clear();
+        lost.clear();
+    }
+
+    std::vector<JPH::BodyID> awake() const {
+        JPH::BodyIDVector active_now;
+        system.GetActiveBodies(JPH::EBodyType::RigidBody, active_now);
+        std::vector<JPH::BodyID> sorted(active_now.begin(), active_now.end());
+        std::sort(sorted.begin(), sorted.end());
+        return sorted;
     }
 
     void destroy(JPH::BodyID id) {  // a copy: the one of the body goes with it
@@ -733,8 +805,17 @@ struct World::Inner {
             // else it would go on with this speed
             bodies().SetLinearAndAngularVelocity(base.GetID(), JPH::Vec3::sZero(), JPH::Vec3::sZero());
             drive.carried = false;
+        } else if (const float left = std::max(drive.time, time); (drive.goal - JPH::Vec3(base.GetPosition())).Length() > kMostSpeed * left) {
+            // nothing can be hit that hard: this is a jump, and what lies on it stays behind
+            const JPH::AABox before = base.GetWorldSpaceBounds();
+            bodies().SetPositionAndRotation(base.GetID(), drive.goal, *drive.goal_rotation, JPH::EActivation::Activate);
+            bodies().SetLinearAndAngularVelocity(base.GetID(), JPH::Vec3::sZero(), JPH::Vec3::sZero());
+            drive.carried = false;
+            wake_around(before);
+            wake_around(base.GetWorldSpaceBounds());
+            return;
         } else {
-            bodies().MoveKinematic(base.GetID(), drive.goal, *drive.goal_rotation, std::max(drive.time, time));
+            bodies().MoveKinematic(base.GetID(), drive.goal, *drive.goal_rotation, left);
             drive.time -= time;
             drive.arrived = drive.time < time * 0.001f;
         }
@@ -830,8 +911,17 @@ struct World::Inner {
     JPH::Ref<Groups> groups = new Groups;
     JPH::PhysicsSystem system;
     std::map<Id, Drive> drives;         // sorted, so the order is always the same
-    std::vector<JPH::BodyID> active, slept;  // after the last step, sorted
+    std::vector<JPH::BodyID> active;    // after the last step, sorted
+    std::vector<JPH::BodyID> changed, merged;  // since somebody read it, sorted
     std::vector<State> lost;
+    bool is_read = true;
+    struct Change {
+        std::uint32_t added = 0, shape = 0;
+    };
+    std::uint32_t change = 0;
+    std::vector<Change> changes;        // by the index of the body: when it got its number and its shape
+    std::deque<Saved> saved;            // sorted by number
+    std::vector<Saved> spare;           // their memory is used again
     std::vector<ShapePtr> shapes;  // by the index of the body: who counts them has to know that they are still in use
 };
 
@@ -907,6 +997,7 @@ Id World::add(const BodySettings &settings) {
     const JPH::BodyID id = inner_->bodies().CreateAndAddBody(body, asleep ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
     if (id.IsInvalid()) return 0;
     inner_->hold(id, settings.shape);
+    inner_->changes[id.GetIndex()].added = inner_->change;
     if (JPH::Body *made = inner_->find(id.GetIndexAndSequenceNumber() + 1); made->IsDynamic()) set_mass(*made, settings.mass);
     return id.GetIndexAndSequenceNumber() + 1;
 }
@@ -1120,7 +1211,8 @@ bool World::follow(Id id, const Walk &walk) {
 
 std::optional<Vector> World::struck(Id id) const {
     const auto found = inner_->drives.find(id);
-    if (found == inner_->drives.end() || !found->second.follows) return std::nullopt;
+    // it can be frozen or removed since the last step
+    if (found == inner_->drives.end() || !found->second.follows || inner_->find_dynamic(id) == nullptr) return std::nullopt;
     return units(found->second.struck);
 }
 
@@ -1186,19 +1278,21 @@ void World::wake(const Vector &mins, const Vector &maxs) {
 Step World::step(float seconds, int parts) {
     Inner &inner = *inner_;
     inner.listener.contacts.clear();
-    inner.lost.clear();
     Step result;
-    if (!(seconds > 0)) return result;
-    const float time = std::min(seconds, 1.0f) / static_cast<float>(std::max(parts, 1));
-    const std::vector<JPH::BodyID> before = std::move(inner.active);
+    if (!(seconds >= kShortest)) return result;
+    seconds = std::min(seconds, 1.0f);
+    parts = std::clamp(parts, 1, static_cast<int>(seconds / kShortest));
+    const float time = seconds / static_cast<float>(parts);
+    inner.begin_moved();
+    inner.merge(inner.changed, inner.active);
     for (auto &[id, drive] : inner.drives) {
         if (!drive.follows) continue;
-        drive.way = (drive.goal - drive.mark) / std::min(seconds, 1.0f);
+        drive.way = (drive.goal - drive.mark) / seconds;
         drive.struck = JPH::Vec3::sZero();
         drive.sent += drive.taken;
         drive.taken = JPH::Vec3::sZero();
     }
-    for (int part = 0; part < std::max(parts, 1); ++part) {
+    for (int part = 0; part < parts; ++part) {
         inner.drive(time);
         const auto error = inner.system.Update(time, 1, &inner.shared.scratch, &inner.shared.jobs(inner.system.GetNumActiveBodies(JPH::EBodyType::RigidBody)));
         inner.shared.scratch.settle();
@@ -1217,10 +1311,9 @@ Step World::step(float seconds, int parts) {
         entry = drive.empty() ? inner.drives.erase(entry) : std::next(entry);
     }
 
-    JPH::BodyIDVector active;
-    inner.system.GetActiveBodies(JPH::EBodyType::RigidBody, active);
     inner.active.clear();
-    for (const JPH::BodyID &id : active) {
+    const std::size_t known = inner.lost.size();
+    for (const JPH::BodyID &id : inner.awake()) {
         JPH::Body *body = inner.system.GetBodyLockInterfaceNoLock().TryGetBody(id);
         const JPH::Vec3 position(body->GetPosition());
         const float most = kFar / kMeter;
@@ -1233,32 +1326,159 @@ Step World::step(float seconds, int parts) {
         state.change = State::Change::Lost;
         inner.lost.push_back(state);
     }
-    for (const State &state : inner.lost) {
+    for (std::size_t i = known; i < inner.lost.size(); ++i) {
+        const State &state = inner.lost[i];
         JPH::Body *body = inner.find(state.body);
         // the box of such a body can not be trusted
         inner.drives.erase(state.body);
         inner.destroy(body->GetID());
     }
-    std::sort(inner.active.begin(), inner.active.end());
-    inner.slept.clear();
-    std::set_difference(before.begin(), before.end(), inner.active.begin(), inner.active.end(), std::back_inserter(inner.slept));
+    inner.merge(inner.changed, inner.active);
     result.awake = static_cast<std::uint32_t>(inner.active.size());
     return result;
 }
 
-void World::moved(std::vector<State> &out) const {
+void World::moved(std::vector<State> &out) {
+    inner_->is_read = true;
     out.clear();
-    for (const auto *list : {&inner_->active, &inner_->slept}) {
-        for (const JPH::BodyID &id : *list) {
-            // Lua can have removed it since the step
-            if (const JPH::Body *body = inner_->system.GetBodyLockInterfaceNoLock().TryGetBody(id)) out.push_back(state_of(*body));
-        }
+    for (const JPH::BodyID &id : inner_->changed) {
+        // Lua can have removed it since the step
+        if (const JPH::Body *body = inner_->system.GetBodyLockInterfaceNoLock().TryGetBody(id)) out.push_back(state_of(*body));
     }
     out.insert(out.end(), inner_->lost.begin(), inner_->lost.end());
     std::sort(out.begin(), out.end(), [](const State &a, const State &b) { return a.body < b.body; });
 }
 
 const std::vector<Contact> &World::contacts() const { return inner_->listener.contacts; }
+
+void World::save(std::int64_t number, std::size_t most) {
+    Inner &inner = *inner_;
+    const auto drop = [&inner](auto entry) {
+        if (inner.spare.size() < 4) inner.spare.push_back(std::move(*entry));
+        return inner.saved.erase(entry);
+    };
+    while (!inner.saved.empty() && inner.saved.back().number >= number) drop(std::prev(inner.saved.end()));
+    while (!inner.saved.empty() && inner.saved.size() >= std::max<std::size_t>(most, 1)) drop(inner.saved.begin());
+    Saved saved;
+    if (!inner.spare.empty()) {
+        saved = std::move(inner.spare.back());
+        inner.spare.pop_back();
+        saved.data.clear();
+        saved.bodies.clear();
+    }
+    saved.number = number;
+    saved.change = inner.change;
+    Recorder recorder(saved.data);
+    JPH::BodyIDVector all;
+    inner.system.GetBodies(all);
+    for (const JPH::BodyID &id : all) {
+        const JPH::Body *body = inner.system.GetBodyLockInterfaceNoLock().TryGetBody(id);
+        if (body->IsStatic()) continue;
+        saved.bodies.push_back({id, static_cast<std::uint32_t>(saved.data.size()), body->GetShape()->GetCenterOfMass()});
+        inner.system.SaveBodyState(*body, recorder);
+    }
+    saved.contacts = saved.data.size();
+    inner.system.SaveState(recorder, JPH::EStateRecorderState::Global | JPH::EStateRecorderState::Contacts);
+    saved.drives.assign(inner.drives.begin(), inner.drives.end());
+    saved.active = inner.active;
+    inner.saved.push_back(std::move(saved));
+}
+
+bool World::restore(std::int64_t number) {
+    Inner &inner = *inner_;
+    const auto found = std::find_if(inner.saved.begin(), inner.saved.end(), [number](const Saved &entry) { return entry.number == number; });
+    if (found == inner.saved.end()) return false;
+    Saved &saved = *found;
+    const auto same_body = [&](const JPH::BodyID &id) {
+        const JPH::Body *body = inner.system.GetBodyLockInterfaceNoLock().TryGetBody(id);
+        return body != nullptr && inner.changes[id.GetIndex()].added <= saved.change;
+    };
+
+    inner.begin_moved();
+    inner.merge(inner.changed, inner.active);
+    inner.merge(inner.changed, inner.awake());
+
+    for (const Saved::Entry &entry : saved.bodies) {
+        if (!same_body(entry.body)) continue;
+        JPH::Body *body = inner.system.GetBodyLockInterfaceNoLock().TryGetBody(entry.body);
+        if (body->IsStatic()) continue;  // frozen since then
+        Recorder recorder(saved.data, entry.at);
+        inner.system.RestoreBodyState(*body, recorder);
+        body->GetMotionProperties()->ClampLinearVelocity();
+        body->GetMotionProperties()->ClampAngularVelocity();
+        // it keeps the center of its mass
+        if (const JPH::Vec3 center = body->GetShape()->GetCenterOfMass(); center != entry.center) {
+            inner.bodies().SetPosition(entry.body, body->GetCenterOfMassPosition() - body->GetRotation() * entry.center, JPH::EActivation::DontActivate);
+        }
+    }
+
+    // the parts of a new shape have other numbers
+    class Known final : public JPH::StateRecorderFilter {
+    public:
+        Known(const Inner &in, std::uint32_t change) : inner_(in), change_(change) {}
+        bool ShouldRestoreContact(const JPH::BodyID &first, const JPH::BodyID &second) const override { return knows(first) && knows(second); }
+
+    private:
+        bool knows(const JPH::BodyID &id) const {
+            return inner_.system.GetBodyLockInterfaceNoLock().TryGetBody(id) != nullptr && inner_.changes[id.GetIndex()].shape <= change_;
+        }
+        const Inner &inner_;
+        std::uint32_t change_;
+    };
+    const JPH::Vec3 gravity = inner.system.GetGravity();
+    Recorder recorder(saved.data, saved.contacts);
+    const Known known(inner, saved.change);
+    inner.system.RestoreState(recorder, &known);
+    inner.system.SetGravity(gravity);
+
+    // what is done for one step or on the way is as it was, what code wants from a body is as it is
+    for (auto &[id, drive] : inner.drives) {
+        const JPH::Body *body = inner.find(id);
+        if (body == nullptr || !same_body(body->GetID())) continue;
+        drive.pushed = false;
+        drive.force = drive.torque = JPH::Vec3::sZero();
+        drive.carried = drive.arrived = false;
+    }
+    for (const auto &[id, old] : saved.drives) {
+        const JPH::Body *body = inner.find(id);
+        if (body == nullptr || !same_body(body->GetID())) continue;
+        Drive &drive = inner.drives[id];
+        drive.fall = old.fall;
+        drive.pushed = old.pushed;
+        drive.force = old.force;
+        drive.torque = old.torque;
+        if (body->IsKinematic()) {
+            drive.carried = old.carried;
+            drive.arrived = old.arrived;
+            drive.time = old.time;
+            drive.goal = old.goal;
+            drive.goal_rotation = old.goal_rotation;
+        }
+        if (drive.follows && old.follows) {
+            drive.blocked = old.blocked;
+            drive.goal = old.goal;
+            drive.mark = old.mark;
+            drive.wish = old.wish;
+            drive.way = old.way;
+            drive.sent = old.sent;
+            drive.struck = old.struck;
+            drive.taken = old.taken;
+        }
+        inner.forget_drive(id);
+    }
+
+    // everything that is awake now, also bodies that came later
+    inner.active = inner.awake();
+    inner.merge(inner.changed, inner.active);
+    inner.listener.contacts.clear();
+    return true;
+}
+
+std::size_t World::saved() const {
+    std::size_t size = 0;
+    for (const Saved &entry : inner_->saved) size += entry.size();
+    return size;
+}
 
 // --- queries
 

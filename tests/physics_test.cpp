@@ -3,6 +3,7 @@
 #include "../src/core/physics.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -575,6 +576,8 @@ void follow_free() {
             CHECK_NEAR(state.position.x, walker.at.x, 0.1);
             CHECK(std::abs(struck.x) < 0.1f && std::abs(struck.z) < 0.1f);
         }
+        CHECK(place.world->set(walker.body, Property::Frozen, 1) && !place.world->struck(walker.body) && !place.world->follow(walker.body, {}));
+        CHECK(place.world->set(walker.body, Property::Frozen, 0) && place.world->struck(walker.body));
         CHECK(!place.world->struck(0) && place.world->release(walker.body) && !place.world->struck(walker.body));
         place.run(1);
         CHECK(place.at(walker.body).position.z < -100);
@@ -947,6 +950,34 @@ void sweeps() {
 
 // --- limits
 
+// Ways are divided by the time of a step.
+void short_steps() {
+    Place place;
+    World &world = *place.world;
+    BodySettings lift = body(cube(16), {0, 0, 16});
+    lift.kind = Kind::Kinematic;
+    const Id base = world.add(lift), load = world.add(body(cube(8), {0, 0, 40})), pulled = world.add(body(cube(8), {300, 0, 8}));
+    place.run(1);
+    const float height = place.at(load).position.z;
+    for (const float seconds : {1e-44f, 1e-20f, 1e-8f, 9e-5f}) {
+        CHECK(world.carry(base, {500, 0, 16}, {}, 0));
+        world.step(seconds, 3);
+        CHECK(place.at(base).position.x == 0 && place.at(load).position.z == height);
+    }
+    // more parts than such a short time has
+    world.follow(pulled, {{400, 0, 8}, std::nullopt, 1e6f, {}});
+    world.step(2e-4f, 32);
+    std::vector<State> states;
+    world.moved(states);
+    for (const State &state : states) CHECK(is_usable(state.position) && is_usable(state.velocity) && is_usable(state.spin));
+    // too fast for a way: it is there, what lay on it is not
+    CHECK_NEAR(place.at(base).position.x, 500, 0.01);
+    CHECK_NEAR(place.at(load).position.x, 0, 1);
+    place.run(1);
+    CHECK_NEAR(place.at(base).position.x, 500, 0.01);
+    CHECK(place.at(load).position.z < -200);  // nothing is under it anymore
+}
+
 void limits() {
     WorldSettings settings;
     settings.bodies = 4;
@@ -1064,6 +1095,167 @@ void same() {
     if (wanted != kHash) std::printf("  hash %016llx\n", static_cast<unsigned long long>(wanted));
 }
 
+// --- back in time
+
+// A bit of everything, code does the same in the same tick.
+struct Story {
+    explicit Story(int threads, int count = 150) : place({}, threads) {
+        place.floor();
+        const ShapePtr kinds[] = {cube(10), ball(9), cube(14)};
+        for (int i = 0; i < count; ++i) {
+            BodySettings settings = body(kinds[i % 3], {static_cast<float>(i % 5 * 24), static_cast<float>(i / 5 % 5 * 24), 60 + static_cast<float>(i / 25 * 30)});
+            settings.velocity = {static_cast<float>(i % 5 * 20), 0, 0};
+            ids.push_back(place.world->add(settings));
+        }
+        plate = place.world->add(body(box({-60, -60, -5}, {60, 60, 5}), {-150, 0, 10}, Kind::Kinematic));
+        for (int i = 0; i < 6; ++i) ids.push_back(place.world->add(body(cube(12), {-150, 0, 28 + static_cast<float>(i * 25)})));
+        walker = std::make_unique<Walker>(place, Vector{-20, 40, 0});
+        place.world->pull(ids[7], {.position = {0, 0, 200}, .rotation = Rotation{0.5f, 0.5f, 0.5f, 0.5f}, .max_force = 1e6f});
+        place.world->set_gravity(ids[20], Vector{0, 100, 100});
+    }
+    void step(int tick) {
+        World &world = *place.world;
+        if (tick % 60 == 0) world.carry(plate, {tick % 120 == 0 ? 150.0f : -150.0f, 0, tick % 120 == 0 ? 60.0f : 10.0f}, {}, 0.8f);
+        world.force(ids[9], {tick % 30 < 15 ? 90000.0f : -90000.0f, 0, 0}, std::nullopt);
+        if (tick % 25 == 0) world.push(ids[12], {0, 3000, 9000}, std::nullopt);
+        walker->step(tick % 80 < 40 ? 200.0f : -200.0f);
+    }
+    std::uint64_t hash() {
+        std::uint64_t value = 1469598103934665603u;
+        for (const Id id : ids) {
+            const State state = place.at(id);
+            for (const float number : {state.position.x, state.position.y, state.position.z, state.rotation.x, state.rotation.y, state.rotation.z, state.rotation.w, state.velocity.x, state.velocity.y,
+                                       state.velocity.z, state.spin.x, state.spin.y, state.spin.z, state.change == State::Change::Slept ? 1.0f : 0.0f}) {
+                value = (value ^ std::bit_cast<std::uint32_t>(number)) * 1099511628211u;
+            }
+        }
+        return value;
+    }
+
+    Place place;
+    std::vector<Id> ids;
+    Id plate = 0;
+    std::unique_ptr<Walker> walker;
+};
+
+// The same steps after restore() give the same bits as before, also when it goes back many times.
+void rewind_same() {
+    for (const int threads : {0, 3}) {
+        Story story(threads);
+        World &world = *story.place.world;
+        std::map<int, std::uint64_t> wanted;
+        std::map<int, Vector> feet;
+        for (int tick = 0; tick < 200; ++tick) {
+            world.save(tick, 32);
+            wanted[tick] = story.hash();
+            feet[tick] = story.walker->at;
+            story.step(tick);
+        }
+        CHECK(!world.restore(167) && !world.restore(200) && world.saved() > 10000);
+        for (const int back : {199, 190, 168}) {
+            CHECK(world.restore(back));
+            story.walker->at = feet[back];
+            for (int tick = back; tick < 200; ++tick) {
+                CHECK(story.hash() == wanted[tick]);
+                if (tick > back) world.save(tick, 32);
+                story.step(tick);
+            }
+        }
+        // other steps have another end, the numbers after it are gone
+        CHECK(world.restore(180));
+        world.save(180, 32);
+        CHECK(!world.restore(181) && world.restore(180) && world.restore(170));
+        story.walker->at = feet[170];
+        world.set_velocity(story.ids[0], {0, 0, 500});
+        for (int tick = 170; tick < 199; ++tick) story.step(tick);
+        CHECK(story.hash() != wanted[199]);
+    }
+}
+
+// What code changed since then stays, the rest goes back.
+void rewind_changes() {
+    Place place;
+    place.floor();
+    const Id still = place.world->add(body(cube(16), {500, 0, 16}));
+    std::vector<Id> ids;
+    for (int i = 0; i < 8; ++i) ids.push_back(place.world->add(body(cube(16), {static_cast<float>(i * 100), 200, 16})));
+    std::vector<Id> tower;
+    for (int i = 0; i < 5; ++i) tower.push_back(place.world->add(body(cube(16), {0, -300, 16 + static_cast<float>(i * 32)})));
+    place.run(4);
+    CHECK(place.awake == 0);
+    const Vector rest = place.at(still).position;
+    for (const Id id : ids) place.world->set_velocity(id, {0, 300, 0});
+    place.run(0.1);
+    std::map<Id, State> then;
+    for (const Id id : ids) then[id] = place.at(id);
+    place.world->save(1, 8);
+    place.world->set_velocity(still, {0, 0, 300});
+    place.run(0.3);
+
+    World &world = *place.world;
+    CHECK(world.remove(ids[0]) && world.set_shape(ids[1], box({-16, -16, -16}, {16, 16, 48})) && world.set(ids[2], Property::Frozen, 1));
+    CHECK(world.set(ids[3], Property::Mass, 700) && world.set_shape(tower[0], cube(15)) && world.remove(tower[2]));
+    const Id added = world.add(body(ball(10), {0, 600, 200}));
+    const Vector frozen = place.at(ids[2]).position;
+    std::vector<State> states;
+    world.moved(states);
+    CHECK(world.restore(1));
+    CHECK(!world.find(ids[0]) && world.find(added)->position.z > 199);
+    for (const std::size_t i : {std::size_t{1}, std::size_t{3}, std::size_t{4}, std::size_t{7}}) {
+        CHECK_NEAR(place.at(ids[i]).position.y, then[ids[i]].position.y, 0.01);
+        CHECK_NEAR(place.at(ids[i]).position.z, then[ids[i]].position.z, 0.01);
+        CHECK_NEAR(place.at(ids[i]).velocity.y, then[ids[i]].velocity.y, 0.01);
+    }
+    CHECK(place.at(ids[2]).position.y == frozen.y);
+    CHECK_NEAR(world.mass(ids[3]), 700, 0.1);
+    // it slept, so nobody would hear about it in the next step
+    const State back = place.at(still);
+    CHECK(back.change == State::Change::Slept && back.position.z == rest.z);
+    world.step(kTick, 1);
+    world.step(kTick, 1);
+    world.moved(states);
+    CHECK(std::any_of(states.begin(), states.end(), [&](const State &state) { return state.body == still && state.position.z == rest.z; }));
+    world.step(kTick, 1);
+    world.moved(states);
+    CHECK(std::none_of(states.begin(), states.end(), [&](const State &state) { return state.body == still; }));
+    place.run(5);
+    CHECK(place.awake == 0);
+    CHECK_NEAR(place.at(tower[0]).position.z, 15, 1);
+
+    // a number of a body that is used again is another one
+    world.save(2, 8);
+    const Vector last = place.at(ids[7]).position;
+    CHECK(world.remove(ids[7]));
+    Id again = 0;
+    for (int i = 0; i < 300 && again != ids[7]; ++i) {
+        if (again != 0) world.remove(again);
+        again = world.add(body(cube(16), {900, 900, 300}));
+    }
+    CHECK(again == ids[7]);
+    CHECK(world.restore(2) && std::abs(last.x - 900) > 100);
+    CHECK_NEAR(place.at(again).position.x, 900, 0.01);
+}
+
+// How much time and memory it takes to go back 8 ticks.
+void rewind_cost() {
+    for (const int count : {50, 200, 1000}) {
+        Story story(0, count);
+        double save = 0, back = 0, step = 0;
+        const auto spent = [](double &sum, const auto &what) {
+            const auto start = Clock::now();
+            what();
+            sum += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        };
+        for (int tick = 0; tick < 300; ++tick) {
+            spent(save, [&] { story.place.world->save(tick, 8); });
+            spent(step, [&] { story.step(tick); });
+        }
+        const double bytes = static_cast<double>(story.place.world->saved()) / 8 / 1024;
+        for (int i = 0; i < 50; ++i) spent(back, [&] { story.place.world->restore(293); });
+        std::printf("  %4d bodies: save %.3f ms, restore %.3f ms, a step %.3f ms, %.0f KiB\n", count, save / 300, back / 50, step / 300, bytes);
+    }
+}
+
 // How long a step takes and when everything rests. Arguments: name of a tuning and its value, by turns.
 void bench(int count, char **arguments) {
     for (const char *scene : {"pile", "towers", "spread"}) {
@@ -1123,7 +1315,7 @@ void memory() {
 
 const std::pair<const char *, void (*)()> kTests[] = {
     {"shapes", shapes}, {"fall", fall}, {"tower", tower}, {"velocity", velocity}, {"gravity", gravity}, {"weak_gravity", weak_gravity}, {"lift", lift}, {"far_away", far_away}, {"ride", ride}, {"ride_drag", ride_drag}, {"ride_ends", ride_ends}, {"follow_free", follow_free}, {"follow_push", follow_push}, {"follow_struck", follow_struck}, {"follow_taken", follow_taken}, {"parked", parked}, {"pull", pull}, {"properties", properties},
-    {"bounce", bounce}, {"fast", fast}, {"layers", layers}, {"rays", rays}, {"sweeps", sweeps}, {"limits", limits}, {"same", same},
+    {"bounce", bounce}, {"fast", fast}, {"layers", layers}, {"rays", rays}, {"sweeps", sweeps}, {"limits", limits}, {"short_steps", short_steps}, {"same", same}, {"rewind_same", rewind_same}, {"rewind_changes", rewind_changes}, {"rewind_cost", rewind_cost},
 };
 
 }  // namespace

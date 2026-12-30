@@ -57,7 +57,15 @@ Steps:
 - [ ] Rising ground that pushes, the weight of a player on what they stand on
 - [ ] The old pushing of `source_movement` ( `push`, the smaller `Shadow` ) is only for servers without `lucid`
 - [ ] Portals: `PhysicsSystem::SetSimCollideBodyVsBody` replaces the collision of two bodies, so a wall can be open only inside of the frame. Stacks across a portal first, they are the hard case
-- [ ] Clients simulate around the player. Idea of the owner, 2026-12-30: everything around that no other player and no code of the server holds is simulated by the client, other players are guessed from their speed and keys. It needs the state of a world to be saved and restored, to repeat some ticks after a wrong guess
+- [x] Going back in time: `lucid.physics.save` and `restore`. The same steps after it give the same bits. What code changed since then stays. 200 bodies: 0.05 ms to save, 0.04 ms to go back, 66 KiB
+- [x] Clients simulate the bodies they created themselves ( debris, casings ), the ones of the server are like lifts for them
+- [ ] Clients guess the bodies of the server around the player ( idea of the owner, 2026-12-30 ):
+  - The player is moved by the client and sent to the server, so only the things around are ever wrong. The body of the player follows it in the world of the client like on the server
+  - The server sends place, rotation, speed and spin together, a few times per second instead of in every tick, and for every client which of its ticks the server had at that time. Without that nobody knows with which own step a crate has to be compared
+  - The client saves every tick. If the place of the server differs too much from the saved one, it goes back, takes the state of the server and repeats the steps with the recorded places of the player. The drawn place slides to the new one, `ecs_views.correct` does that already
+  - Not guessed: what code of the server moved in the last ticks ( `moveTo`, `setVelocity`, a changed `Transform` ) or what follows another player. The server marks it, there it is a lift as today
+  - Other players push with the place that `ecs/prediction.lua` guesses
+  - Only bodies near the player, the rest is drawn late as today and costs nothing
 - [ ] Joints, ragdolls, vehicles, floating
 
 Benchmark, boxes of 40 units on a flat floor, one thread, Ryzen 5900X, `dw-tests/gmod/lucid/bench_physics.lua` ( mean of the first 200 ticks ):

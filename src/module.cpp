@@ -31,7 +31,7 @@ namespace {
 using namespace lua;
 
 // The protocol of the `lucid` table. Raise it when Dreamwork has to know about a change.
-constexpr int kVersion = 7;
+constexpr int kVersion = 8;
 
 #if defined(LUCID_CLIENT)
 // Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
@@ -1255,7 +1255,7 @@ struct Filler {
 
 // world, numbers -> how many bodies. 15 numbers for each: body, 0 moves, 1 rests, 2 lost, then the ones of find()
 int physics_moved(lua_State *L) {
-    const physics::World &world = check_world(L);
+    physics::World &world = check_world(L);
     Filler out(L);
     std::vector<physics::State> &states = self<State>(L).states;
     world.moved(states);
@@ -1265,6 +1265,21 @@ int physics_moved(lua_State *L) {
         for (const float value : numbers_of(state)) out.add(value);
     }
     lua_pushnumber(L, static_cast<double>(states.size()));
+    return 1;
+}
+
+// world, number, most?
+int physics_save(lua_State *L) {
+    physics::World &world = check_world(L);
+    const auto number = static_cast<std::int64_t>(check_integer(L, 2, "number", 0, 9007199254740991));
+    world.save(number, is_none(L, 3) ? 32 : static_cast<std::size_t>(check_integer(L, 3, "most", 1, 1024)));
+    return 0;
+}
+
+// world, number -> is it known
+int physics_restore(lua_State *L) {
+    physics::World &world = check_world(L);
+    lua_pushboolean(L, world.restore(static_cast<std::int64_t>(check_integer(L, 2, "number", 0, 9007199254740991))));
     return 1;
 }
 
@@ -1536,6 +1551,8 @@ void push_library(lua_State *L, State *state) {
     set_function<physics_count>(L, "count", state);
     set_function<physics_step>(L, "step", state);
     set_function<physics_moved>(L, "moved", state);
+    set_function<physics_save>(L, "save", state);
+    set_function<physics_restore>(L, "restore", state);
     set_function<physics_contacts>(L, "contacts", state);
     set_function<physics_ray>(L, "ray", state);
     set_function<physics_sweep>(L, "sweep", state);

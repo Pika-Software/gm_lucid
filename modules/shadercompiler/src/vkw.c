@@ -133,6 +133,8 @@ static bool no_dest(uint32_t op) {
   case 0x60:
   case 0xfffd:
   case 0x1f:
+  case 0x2f: /* defb and defi, their numbers are no registers */
+  case 0x30:
   case 0x51:
   case 0x52:
   case 0x53:

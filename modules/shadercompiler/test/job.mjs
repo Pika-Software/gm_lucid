@@ -58,6 +58,36 @@ function job(opts) {
   return { status, out, msgs };
 }
 
+// Direct3D 9 only has the registers r0 - r31, it refuses the whole shader without a word if there is another one
+function highestTemporary(code) {
+  let highest = -1;
+  for (let i = 4; i < code.length; ) {
+    const token = code.readUInt32LE(i),
+      op = token & 0xffff;
+    if (op === 0xffff) break;
+    const length = op === 0xfffe ? (token >>> 16) & 0x7fff : (token >>> 24) & 15;
+    // comments, dcl, defb, defi and def have no registers to look at
+    if (![0xfffe, 0x1f, 0x2f, 0x30, 0x51].includes(op))
+      for (let k = 1; k <= length; ++k) {
+        const t = code.readUInt32LE(i + k * 4);
+        if (t >>> 31 && ((t >>> 28) & 7) === 0 && ((t >>> 11) & 3) === 0)
+          highest = Math.max(highest, t & 0x7ff);
+      }
+    i += 4 + length * 4;
+  }
+  return highest;
+}
+
+// the compiler counts loops with `defi i0, 255`, that number is not a register
+const loop = job({
+  profile: "ps_3_0",
+  source: `float4 main( float2 uv : TEXCOORD0 ) : COLOR { float4 s = 0.3;
+    [loop] for( int i = 0; i < 40; i++ ) s = frac( s * 1.7 + uv.xyxy + 0.08 );
+    return s; }`,
+});
+assert.equal(loop.status, 0, loop.msgs);
+assert.ok(highestTemporary(loop.out) < 32, "registers of a loop: r" + highestTemporary(loop.out));
+
 const source = fs.readFileSync(`${dir}/tint_ps30.hlsl`, "utf8");
 const files = { "tint.h": fs.readFileSync(`${dir}/tint.h`, "utf8") };
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audio.hpp"
 #include "codec.hpp"
 #include "crypto.hpp"
 #include "files.hpp"
@@ -9,6 +10,7 @@
 
 #include <uv.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -69,13 +71,14 @@ struct ServeOptions {
 };
 
 struct Event {
-    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close, Response, Result, Message, Change, Request };
+    enum class Type : std::uint8_t { Connect, Accept, Data, End, Close, Response, Result, Message, Change, Request, Ready };
 
     Type type;
     Id id = 0;                   // Request: the server
     Id peer = 0;                 // Accept: id of the new connection, Request: its id
     int port = 0;                // Connect, Accept, Response: status, Close of a WebSocket: code or 0
-    std::string data{};          // Data: bytes, Connect / Accept: address, Close: error or empty, Response: header lines, Result: output or error, Change: name or empty
+    std::string data{};          // Data: bytes, Connect / Accept: address, Close: error or empty, Response: header lines, Result: output or error, Change: name or empty,
+                                 // Ready of a scene: name of the output
     std::shared_ptr<Link> link{};  // Accept, Data, Message
     std::string url{};           // Response: after redirects, Close of a WebSocket: reason
     std::string address{};       // Response: IP that answered
@@ -83,6 +86,8 @@ struct Event {
     std::size_t consumed = 0;    // Result of codec
     std::optional<std::string> messages{};  // Result of a shader that compiled
     std::optional<int> status{};  // Result of crypto, `data` is empty if it is not 0
+    audio::SoundPtr sound{};     // Result of decode_audio
+    std::optional<audio::Trace> trace{};  // Result of trace_audio
     std::size_t held = 0;        // Result of a job: its share of Limits::memory
     bool binary = false;         // Message
     std::shared_ptr<Incoming> request{};  // Request
@@ -143,6 +148,9 @@ struct Limits {
     std::uint64_t crypto_memory = std::uint64_t{2} << 30;  // the most that Argon2 or scrypt may take
     std::uint64_t crypto_time_ms = 0;                      // and for how long, 0 is no limit
     bool network = false;  // makes every request HttpRequest::restricted
+    // Sounds: scenes at once with their voices, traces that run, meshes, triangles and bytes of decoded sounds.
+    std::size_t scenes = 64, voices = 65536, traces = 1u << 20, meshes = 1u << 20;
+    std::size_t triangles = static_cast<std::size_t>(-1), sounds = static_cast<std::size_t>(-1);
 };
 
 class Http;
@@ -172,6 +180,7 @@ public:
     // `false` if the socket is not connected ( yet ) or closing.
     bool send(Id id, std::string data);
     // Sends what is queued, then closes. `abort` drops it. Both are answered by one Close event.
+    // Also ends scenes and voices.
     bool close(Id id, bool abort);
     std::optional<std::size_t> unsent(Id id) const;
 
@@ -215,6 +224,25 @@ public:
     // Paths like the ones of files, those that do not exist are skipped. `close` ends it.
     Id watch(const std::vector<std::string> &folders);
 
+    // A scene for sounds: a Ready event, then a Close event if it fails or after close_audio(). 0 if there are too many.
+    Id open_audio(const audio::Settings &settings);
+    // Its voices, traces and meshes end with it, those with events by a Close event.
+    bool close_audio(Id scene);
+    // Answered by one Result event, after that its id is the sound. 0 like run().
+    Id decode_audio(std::string_view data);
+    const audio::Sound *find_sound(Id sound) const;
+    // Voices that play it go on.
+    bool free_sound(Id sound);
+    // A voice, a Close event tells its end. 0 if there are too many or no such sound or scene.
+    Id play_audio(Id scene, Id sound, const audio::VoiceSettings &settings);
+    // Answered by one Result event.
+    Id trace_audio(Id scene, const audio::Vector &from, const audio::Vector &to);
+    Id add_mesh(Id scene, audio::Mesh mesh);
+    bool remove_mesh(Id mesh);
+    // Nothing if it does not exist any more. `id` is one of a scene, voice or mesh.
+    enum class Part : std::uint8_t { Scene, Voice, Trace, Mesh };
+    audio::Engine *find_audio(Part part, Id id) const;
+
     std::optional<Event> poll();
 
 private:
@@ -229,11 +257,24 @@ private:
         std::optional<std::uint64_t> upload{};  // how much of a body can still be sent
     };
 
+    struct Scene {
+        std::shared_ptr<audio::Engine> engine;  // nothing: it closes
+    };
+    struct Member {
+        Id scene = 0;
+        Part part = Part::Voice;
+        std::size_t triangles = 0;
+    };
+
     using Task = std::function<void()>;
 
     const Known *usable(Id id) const;
     // Whether there is room for a job with this input.
     bool fits(std::size_t input) const;
+    Id add_member(Id scene, Part part, std::size_t triangles = 0);
+    void remove_member(Id id);
+    // The event of something with sound is about to be given to Lua.
+    void on_audio(Event &event);
     // `body` fills the Result event.
     Id start(std::size_t input, std::function<void(Event &event, const Workers::Stop &stop)> body);
     void post(Task task);
@@ -272,6 +313,12 @@ private:
     // Lua thread: the ids Lua heard of. poll() drops the events of all others.
     std::unordered_map<Id, Known> known_;
     std::unique_ptr<Workers> workers_;
+    std::unordered_map<Id, Scene> scenes_;
+    std::unordered_map<Id, Member> members_;
+    std::array<std::size_t, 4> member_count_{};
+    std::size_t triangles_ = 0;
+    std::unordered_map<Id, audio::SoundPtr> sounds_;
+    std::size_t sound_size_ = 0;
 
     // loop thread
     std::unordered_map<Id, Socket *> sockets_;

@@ -421,7 +421,8 @@ struct SocketSite : Site {
     std::string end(const std::string &frames) {
         log.clear();
         const std::string got = ask(kUpgrade + "\r\n" + frames);
-        CHECK(!log.empty());
+        // the client can see the end before this side does
+        CHECK(until([&] { return !log.empty() && log.back().compare(0, 6, "close ") == 0; }));
         return log.empty() ? "" : log.back();
     }
 };

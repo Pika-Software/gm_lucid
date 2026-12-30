@@ -9,6 +9,7 @@
 - Compression and checksums
 - Crypto: Argon2, scrypt, AES, X25519, Ed25519, RSA. Dreamwork uses it once its crypto files are committed and `modules/worklet/crypto.lua` is loaded.
 - VTF, PNG, JPEG, GIF and WebP to each other
+- Steam Audio with a mixer, decoders and the output to the sound card. Dreamwork only has the internal `engine.audio`, the public API is not designed yet.
 - Shader compiler
 - Files and the watcher
 - Registry and hardware info
@@ -16,13 +17,12 @@
 
 ## Next, in this order
 
-1. Steam Audio
-2. UDP and Unix sockets, DNS API
-3. Physics ( Jolt )
-4. WebRTC data channels
-5. Batch math, only where the data stays in C++: there is no gain for Lua tables
-6. Workshop and bytecode
-7. macOS
+1. UDP and Unix sockets, DNS API
+2. Physics ( Jolt )
+3. WebRTC data channels
+4. Batch math, only where the data stays in C++: there is no gain for Lua tables
+5. Workshop and bytecode
+6. macOS
 
 ## Before the first release
 
@@ -34,4 +34,6 @@
 
 ## Maybe later
 
+- Sounds that are not decoded as a whole: long music, radio, voice chat
+- Doppler
 - Postgres, MySQL, Redis

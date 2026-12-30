@@ -43,6 +43,11 @@
 using namespace emscripten;
 #endif
 
+// The native module of lucid: src/core/audio_engine.cpp includes this file.
+#ifdef STEAMAUDIO_NATIVE
+void lucid_reverb_seed(unsigned seed);
+#endif
+
 namespace {
 
 // Bumped on every incompatible change of the C ABI or the params packet.
@@ -210,6 +215,7 @@ struct WorldConfig {
     int numOcclusionSamples = 16;
     int numTransmissionRays = 8;
     int reverbMode = kReverbSource;  // 0 off, 1 listener, 2 per source (setReverbMode at runtime)
+    int numThreads = 1;  // for reflections. No pthreads in wasm, see patches/steam-audio-wasm-sync-threadpool.patch
 };
 
 // Runtime-tunable rendering. Defaults are physically neutral (no floors, no boosts);
@@ -272,6 +278,7 @@ struct SourceState {
     std::vector<float> input;   // render(): the next frame, cleared after each render
     float gain = 1.0f;          // gain of the last rendered frame
     float targetGain = 1.0f;    // reached by a linear ramp over the next render()
+    float reverbSend = 1.0f;    // scales what goes into the reverb
     bool reflectNow = false;    // simulate(): picked by the reflection budget this run
 };
 
@@ -384,7 +391,7 @@ public:
         meshSettings.triangles = triangles;
         meshSettings.materialIndices = materialIndices;
         meshSettings.materials = &mat;
-        return addStaticMesh(meshSettings);
+        return addStaticMesh(meshSettings) != 0;
     }
 
     // Add a static triangle mesh. `vertices` holds xyz triples, `triangles` index triples,
@@ -392,26 +399,33 @@ public:
     // (absorption low/mid/high, scattering, transmission low/mid/high), like addBox.
     bool addMesh(const float* vertices, int numVertices, const int* triangles, int numTriangles,
                  const int* materialIndices, const float* materials, int numMaterials) {
-        if (!alive() || !requireSimulation("addMesh")) return false;
+        return addObject(vertices, numVertices, triangles, numTriangles, materialIndices, materials, numMaterials, false) != 0;
+    }
+
+    // The same, but returns an id for removeObject(), 0 on failure. A movable one starts where its vertices are and
+    // follows moveObject().
+    int addObject(const float* vertices, int numVertices, const int* triangles, int numTriangles,
+                  const int* materialIndices, const float* materials, int numMaterials, bool movable) {
+        if (!alive() || !requireSimulation("addMesh")) return 0;
         if (numVertices <= 0 || numTriangles <= 0 || numMaterials <= 0) {
-            return fail("addMesh: empty mesh");
+            return fail0("addMesh: empty mesh");
         }
         if (!vertices || !triangles || !materialIndices || !materials) {
-            return fail("addMesh: null array");
+            return fail0("addMesh: null array");
         }
         for (int i = 0; i < numVertices; ++i) {
             if (!finite3(vertices[i * 3], vertices[i * 3 + 1], vertices[i * 3 + 2])) {
-                return fail("addMesh: non-finite vertex " + std::to_string(i));
+                return fail0("addMesh: non-finite vertex " + std::to_string(i));
             }
         }
         for (int i = 0; i < numTriangles * 3; ++i) {
             if (triangles[i] < 0 || triangles[i] >= numVertices) {
-                return fail("addMesh: triangle index out of range");
+                return fail0("addMesh: triangle index out of range");
             }
         }
         for (int i = 0; i < numTriangles; ++i) {
             if (materialIndices[i] < 0 || materialIndices[i] >= numMaterials) {
-                return fail("addMesh: material index out of range");
+                return fail0("addMesh: material index out of range");
             }
         }
 
@@ -439,7 +453,81 @@ public:
         meshSettings.triangles = const_cast<IPLTriangle*>(reinterpret_cast<const IPLTriangle*>(triangles));
         meshSettings.materialIndices = const_cast<IPLint32*>(materialIndices);
         meshSettings.materials = mats.data();
-        return addStaticMesh(meshSettings);
+        return addStaticMesh(meshSettings, movable);
+    }
+
+    // `matrix`: 3 rows of 4, from the vertices of a movable object to the world. The next commitScene() applies it.
+    bool moveObject(int id, const float* matrix) {
+        Object* object = objectAt(id);
+        if (!object) return false;
+        if (!object->instance) return fail("moveObject: the object is not movable");
+        for (int i = 0; i < 12; ++i) {
+            if (!std::isfinite(matrix[i])) return fail("moveObject: non-finite matrix");
+        }
+        IPLMatrix4x4 transform{};
+        std::memcpy(transform.elements, matrix, 12 * sizeof(float));
+        transform.elements[3][3] = 1.0f;
+        iplInstancedMeshUpdateTransform(object->instance, scene_, transform);
+        sceneDirty_ = true;
+        return true;
+    }
+
+    bool removeObject(int id) {
+        Object* object = objectAt(id);
+        if (!object) return false;
+        releaseObject(*object);
+        objects_.erase(objects_.begin() + (object - objects_.data()));
+        sceneDirty_ = true;
+        return true;
+    }
+
+    // What a point source at `from` is for ears at `to`, without a source and without the listener:
+    // distance attenuation, occlusion, transmission[3], air[3].
+    bool trace(const float* from, const float* to, float* out) {
+        if (!alive() || !requireSimulation("trace")) return false;
+        if (!finite3(from[0], from[1], from[2]) || !finite3(to[0], to[1], to[2])) return fail("trace: non-finite position");
+        if (!tracer_) {
+            IPLSimulationSettings settings{};
+            settings.flags = IPL_SIMULATIONFLAGS_DIRECT;
+            settings.sceneType = IPL_SCENETYPE_DEFAULT;
+            settings.maxNumOcclusionSamples = config_.numOcclusionSamples;
+            settings.maxNumSources = 1;
+            settings.numThreads = 1;
+            settings.samplingRate = config_.sampleRate;
+            settings.frameSize = config_.frameSize;
+            if (!check(iplSimulatorCreate(context_, &settings, &tracer_), "iplSimulatorCreate")) return false;
+            iplSimulatorSetScene(tracer_, scene_);
+            IPLSourceSettings sourceSettings{};
+            sourceSettings.flags = IPL_SIMULATIONFLAGS_DIRECT;
+            if (!check(iplSourceCreate(tracer_, &sourceSettings, &tracerSource_), "iplSourceCreate")) {
+                iplSimulatorRelease(&tracer_);
+                return false;
+            }
+            iplSourceAdd(tracerSource_, tracer_);
+            iplSimulatorCommit(tracer_);
+        }
+        if (!commitScene()) return false;
+        const auto flags = static_cast<IPLDirectSimulationFlags>(
+            IPL_DIRECTSIMULATIONFLAGS_DISTANCEATTENUATION | IPL_DIRECTSIMULATIONFLAGS_AIRABSORPTION |
+            IPL_DIRECTSIMULATIONFLAGS_OCCLUSION | IPL_DIRECTSIMULATIONFLAGS_TRANSMISSION);
+        IPLSimulationInputs inputs = directInputs(flags);
+        inputs.flags = IPL_SIMULATIONFLAGS_DIRECT;
+        inputs.source = makeCoords({from[0], from[1], from[2]}, {0, 0, -1}, {0, 1, 0});
+        iplSourceSetInputs(tracerSource_, IPL_SIMULATIONFLAGS_DIRECT, &inputs);
+        IPLSimulationSharedInputs shared{};
+        shared.listener = makeCoords({to[0], to[1], to[2]}, {0, 0, -1}, {0, 1, 0});
+        iplSimulatorSetSharedInputs(tracer_, IPL_SIMULATIONFLAGS_DIRECT, &shared);
+        iplSimulatorRunDirect(tracer_);
+        IPLSimulationOutputs outputs{};
+        iplSourceGetOutputs(tracerSource_, IPL_SIMULATIONFLAGS_DIRECT, &outputs);
+        out[0] = outputs.direct.distanceAttenuation;
+        if (tuning_.normalizeDistance) out[0] = std::min(1.0f, out[0] * tuning_.minDistance);
+        out[1] = outputs.direct.occlusion;
+        for (int i = 0; i < 3; ++i) {
+            out[2 + i] = outputs.direct.transmission[i];
+            out[5 + i] = outputs.direct.airAbsorption[i];
+        }
+        return true;
     }
 
 #ifndef STEAMAUDIO_CAPI
@@ -511,6 +599,7 @@ public:
         src.smoothInit = false;
         src.input.assign(static_cast<size_t>(config_.frameSize), 0.0f);
         src.gain = src.targetGain = 1.0f;
+        src.reverbSend = 1.0f;
         ++numLive_;
         return makeId(slot, src.generation);
     }
@@ -569,6 +658,15 @@ public:
         if (!src) return false;
         if (!std::isfinite(gain) || gain < 0.0f) return fail("setSourceGain: gain must be finite and >= 0");
         src->targetGain = gain;
+        return true;
+    }
+
+    // How much of a source goes into the reverb, 1 by default.
+    bool setSourceReverb(int id, float amount) {
+        SourceState* src = sourceAt(id);
+        if (!src) return false;
+        if (!std::isfinite(amount) || amount < 0.0f) return fail("setSourceReverb: amount must be finite and >= 0");
+        src->reverbSend = amount;
         return true;
     }
 
@@ -666,21 +764,12 @@ public:
 
         for (SourceState& src : slots_) {
             if (!src.live) continue;
-            IPLSimulationInputs inputs{};
+            IPLSimulationInputs inputs = directInputs(src.active ? direct : static_cast<IPLDirectSimulationFlags>(0));
             if (src.active) {
                 inputs.flags = static_cast<IPLSimulationFlags>(
                     IPL_SIMULATIONFLAGS_DIRECT | (src.reflectNow ? IPL_SIMULATIONFLAGS_REFLECTIONS : 0));
-                inputs.directFlags = direct;
             }
             inputs.source = makeCoords(src.position, src.ahead, src.up);
-            inputs.distanceAttenuationModel.type = IPL_DISTANCEATTENUATIONTYPE_INVERSEDISTANCE;
-            inputs.distanceAttenuationModel.minDistance = tuning_.minDistance;
-            inputs.airAbsorptionModel.type = IPL_AIRABSORPTIONTYPE_DEFAULT;
-            inputs.occlusionType = IPL_OCCLUSIONTYPE_VOLUMETRIC;
-            inputs.occlusionRadius = tuning_.occlusionRadius;
-            inputs.numOcclusionSamples = config_.numOcclusionSamples;
-            inputs.numTransmissionRays = config_.numTransmissionRays;
-            inputs.reverbScale[0] = inputs.reverbScale[1] = inputs.reverbScale[2] = 1.0f;
             iplSourceSetInputs(src.handle, simFlags(), &inputs);
         }
 
@@ -998,7 +1087,7 @@ public:
         const bool perSource = reverbMode_ == kReverbSource && src.reflection;
         const bool shared = reverbMode_ == kReverbListener && listenerReverb_;
         if (perSource || shared) {
-            float wetIn = tuning_.reflectionsGain;
+            float wetIn = tuning_.reflectionsGain * src.reverbSend;
             if (tuning_.reflectionsFollowDistance) {
                 wetIn *= std::max(sp.distanceAttenuation, tuning_.reflectionsDistanceFloor);
             }
@@ -1071,13 +1160,13 @@ public:
             }
         }
 
-        for (IPLStaticMesh& m : meshes_) {
-            if (m) {
-                iplStaticMeshRemove(m, scene_);
-                iplStaticMeshRelease(&m);
-            }
+        for (Object& object : objects_) releaseObject(object);
+        objects_.clear();
+        if (tracerSource_) {
+            iplSourceRemove(tracerSource_, tracer_);
+            iplSourceRelease(&tracerSource_);
         }
-        meshes_.clear();
+        if (tracer_) iplSimulatorRelease(&tracer_);
         if (simulator_) iplSimulatorRelease(&simulator_);
         if (scene_) iplSceneRelease(&scene_);
         if (hrtf_) iplHRTFRelease(&hrtf_);
@@ -1086,6 +1175,12 @@ public:
         scene_ = nullptr;
         hrtf_ = nullptr;
         context_ = nullptr;
+    }
+
+    // For methods that return an id.
+    int fail0(const std::string& message) {
+        error_ = message;
+        return 0;
     }
 
     bool isDestroyed() const { return context_ == nullptr; }
@@ -1121,7 +1216,18 @@ private:
 
         IPLContextSettings contextSettings{};
         contextSettings.version = STEAMAUDIO_VERSION;
+#if defined(STEAMAUDIO_NATIVE)
+        // A context writes the global variables of the library, worlds of other threads may use them: there is one for all.
+        static const IPLContext shared = [&] {
+            contextSettings.logCallback = [](IPLLogLevel, const char *) {};
+            IPLContext context = nullptr;
+            return iplContextCreate(&contextSettings, &context) == IPL_STATUS_SUCCESS ? context : nullptr;
+        }();
+        if (shared == nullptr) return fail("iplContextCreate failed");
+        context_ = iplContextRetain(shared);
+#else
         if (!check(iplContextCreate(&contextSettings, &context_), "iplContextCreate")) return false;
+#endif
 
         audioSettings_ = {config_.sampleRate, config_.frameSize};
 
@@ -1147,7 +1253,7 @@ private:
             simSettings.maxDuration = config_.reflectionDuration;
             simSettings.maxOrder = 0;
             simSettings.maxNumSources = config_.maxSources + 1;  // + the listener reverb source
-            simSettings.numThreads = 1;  // no pthreads; see patches/steam-audio-wasm-sync-threadpool.patch
+            simSettings.numThreads = std::max(config_.numThreads, 1);
             simSettings.samplingRate = config_.sampleRate;
             simSettings.frameSize = config_.frameSize;
             if (!check(iplSimulatorCreate(context_, &simSettings, &simulator_), "iplSimulatorCreate")) return false;
@@ -1191,23 +1297,75 @@ private:
         return true;
     }
 
-    bool addStaticMesh(const IPLStaticMeshSettings& settings) {
+    // A mesh in the scene, or for a movable one in a scene of its own that is placed in it.
+    struct Object {
+        int id = 0;
         IPLStaticMesh mesh = nullptr;
-        if (!check(iplStaticMeshCreate(scene_, const_cast<IPLStaticMeshSettings*>(&settings), &mesh),
-                   "iplStaticMeshCreate")) {
-            return false;
+        IPLScene part = nullptr;
+        IPLInstancedMesh instance = nullptr;
+    };
+
+    Object* objectAt(int id) {
+        if (!alive()) return nullptr;
+        for (Object& object : objects_) {
+            if (object.id == id) return &object;
         }
-        iplStaticMeshAdd(mesh, scene_);
-        meshes_.push_back(mesh);
+        fail("invalid object id " + std::to_string(id));
+        return nullptr;
+    }
+
+    void releaseObject(Object& object) {
+        if (object.instance) {
+            iplInstancedMeshRemove(object.instance, scene_);
+            iplInstancedMeshRelease(&object.instance);
+        }
+        if (object.mesh) {
+            iplStaticMeshRemove(object.mesh, object.part ? object.part : scene_);
+            iplStaticMeshRelease(&object.mesh);
+        }
+        if (object.part) iplSceneRelease(&object.part);
+    }
+
+    int addStaticMesh(const IPLStaticMeshSettings& settings, bool movable = false) {
+        Object object;
+        if (movable) {
+            IPLSceneSettings sceneSettings{};
+            sceneSettings.type = IPL_SCENETYPE_DEFAULT;
+            if (!check(iplSceneCreate(context_, &sceneSettings, &object.part), "iplSceneCreate")) return 0;
+        }
+        IPLScene scene = movable ? object.part : scene_;
+        if (!check(iplStaticMeshCreate(scene, const_cast<IPLStaticMeshSettings*>(&settings), &object.mesh),
+                   "iplStaticMeshCreate")) {
+            releaseObject(object);
+            return 0;
+        }
+        iplStaticMeshAdd(object.mesh, scene);
+        if (movable) {
+            iplSceneCommit(object.part);
+            IPLInstancedMeshSettings instanceSettings{};
+            instanceSettings.subScene = object.part;
+            for (int i = 0; i < 4; ++i) instanceSettings.transform.elements[i][i] = 1.0f;
+            if (!check(iplInstancedMeshCreate(scene_, &instanceSettings, &object.instance), "iplInstancedMeshCreate")) {
+                releaseObject(object);
+                return 0;
+            }
+            iplInstancedMeshAdd(object.instance, scene_);
+        }
+        object.id = ++lastObject_;
+        objects_.push_back(object);
         sceneDirty_ = true;
-        return true;
+        return object.id;
     }
 
     // Steam Audio picks the FDN delay lengths of each parametric reverb with rand() (+0..100
     // samples per delay line). Seeding it first makes the reverb of a slot the same in every
     // world and every run (simulating and rendering instances, tests), while slots still differ.
     bool createReflectionEffect(IPLReflectionEffect* effect, unsigned seed) {
+#ifdef STEAMAUDIO_NATIVE
+        lucid_reverb_seed(seed);  // rand() belongs to the game
+#else
         std::srand(seed);
+#endif
         // Parametric reverb is mono-in / mono-out: it only writes channel 0.
         IPLReflectionEffectSettings reflectSettings{};
         reflectSettings.type = IPL_REFLECTIONEFFECTTYPE_PARAMETRIC;
@@ -1260,6 +1418,20 @@ private:
             reflectParams.eq[i] = 1.0f;  // only used by hybrid
         }
         iplReflectionEffectApply(effect, &reflectParams, &in, &reflectOut_, nullptr);
+    }
+
+    IPLSimulationInputs directInputs(IPLDirectSimulationFlags flags) const {
+        IPLSimulationInputs inputs{};
+        inputs.directFlags = flags;
+        inputs.distanceAttenuationModel.type = IPL_DISTANCEATTENUATIONTYPE_INVERSEDISTANCE;
+        inputs.distanceAttenuationModel.minDistance = tuning_.minDistance;
+        inputs.airAbsorptionModel.type = IPL_AIRABSORPTIONTYPE_DEFAULT;
+        inputs.occlusionType = IPL_OCCLUSIONTYPE_VOLUMETRIC;
+        inputs.occlusionRadius = tuning_.occlusionRadius;
+        inputs.numOcclusionSamples = config_.numOcclusionSamples;
+        inputs.numTransmissionRays = config_.numTransmissionRays;
+        inputs.reverbScale[0] = inputs.reverbScale[1] = inputs.reverbScale[2] = 1.0f;
+        return inputs;
     }
 
     IPLSimulationFlags simFlags() const {
@@ -1387,7 +1559,10 @@ private:
     IPLAudioBuffer master_{};      // render(): sum of all sources + shared reverb
     std::vector<float> interleaved_;
     std::vector<float> packed_;
-    std::vector<IPLStaticMesh> meshes_;
+    std::vector<Object> objects_;
+    int lastObject_ = 0;
+    IPLSimulator tracer_ = nullptr;  // for trace(), made by its first call
+    IPLSource tracerSource_ = nullptr;
     std::vector<SourceState> slots_;
     std::vector<int> free_;  // removed slots, reused last-in first-out
     int numLive_ = 0;

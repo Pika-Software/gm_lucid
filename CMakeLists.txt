@@ -72,6 +72,7 @@ endif()
 
 include(cmake/crypto.cmake)
 include(cmake/image.cmake)
+include(cmake/audio.cmake)
 
 # what every build has: compression and checksums reach nothing outside of the process
 add_library(lucid_codec STATIC src/core/codec.cpp src/core/lzw.cpp src/core/checksum.cpp)
@@ -81,9 +82,12 @@ list(TRANSFORM LUCID_IMAGE_SOURCES PREPEND src/core/)
 add_library(lucid_image STATIC ${LUCID_IMAGE_SOURCES})
 target_link_libraries(lucid_image PRIVATE lucid_codec lucid_wuffs webp webpdemux ZLIB::ZLIB lucid_options)
 
-add_library(lucid_core STATIC src/core/runtime.cpp src/core/threads.cpp src/core/system.cpp src/core/shader.cpp src/core/module_folder.cpp src/core/http.cpp
+add_library(lucid_audio STATIC src/core/audio_decode.cpp src/core/audio_engine.cpp src/core/threads.cpp)
+target_link_libraries(lucid_audio PRIVATE lucid_phonon lucid_decoders lucid_pffft lucid_options)
+
+add_library(lucid_core STATIC src/core/runtime.cpp src/core/runtime_audio.cpp src/core/system.cpp src/core/shader.cpp src/core/module_folder.cpp src/core/http.cpp
     src/core/websocket.cpp src/core/net.cpp src/core/server.cpp src/core/files.cpp src/core/watch.cpp src/core/text.cpp)
-target_link_libraries(lucid_core PUBLIC uv_a lucid_codec lucid_crypto lucid_image PRIVATE libcurl_static lucid_llhttp ZLIB::ZLIB lucid_options ${CMAKE_DL_LIBS})
+target_link_libraries(lucid_core PUBLIC uv_a lucid_codec lucid_crypto lucid_image lucid_audio PRIVATE libcurl_static lucid_llhttp ZLIB::ZLIB lucid_options ${CMAKE_DL_LIBS})
 target_include_directories(lucid_core PRIVATE modules/shadercompiler/native)
 # made of the WebAssembly module, which needs another toolchain
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/modules/shadercompiler/dist/c/hlslc.h AND NOT MSVC)
@@ -111,7 +115,7 @@ lucid_module(lucid_server gmsv_lucid)
 lucid_module(lucid_client gmcl_lucid LUCID_CLIENT)
 
 if(LUCID_FUZZ)
-    foreach(part codec crypto image)
+    foreach(part codec crypto image audio)
         add_executable(${part}_fuzz tests/${part}_fuzz.cpp)
         target_link_libraries(${part}_fuzz PRIVATE lucid_${part} lucid_options)
         target_link_options(${part}_fuzz PRIVATE -fsanitize=fuzzer)
@@ -120,7 +124,7 @@ endif()
 
 if(LUCID_TESTS)
     enable_testing()
-    set(tests core codec crypto image http websocket server files)
+    set(tests core codec crypto image audio http websocket server files)
     if(TARGET lucid_shader)
         list(APPEND tests shader)
     endif()

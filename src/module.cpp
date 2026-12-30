@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #include <memory>
 #include <mutex>
@@ -28,12 +29,13 @@ namespace {
 using namespace lua;
 
 // The protocol of the `lucid` table. Raise it when Dreamwork has to know about a change.
-constexpr int kVersion = 3;
+constexpr int kVersion = 4;
 
 #if defined(LUCID_CLIENT)
 // Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
 // the player does not. Only the launch option takes the limits away, nothing that Lua can do.
-constexpr Limits kClientLimits{512u * 1024 * 1024, 1024u * 1024 * 1024, 64u * 1024 * 1024, 512u * 1024 * 1024, 120000, true};
+constexpr Limits kClientLimits{512u * 1024 * 1024, 1024u * 1024 * 1024, 64u * 1024 * 1024, 512u * 1024 * 1024, 120000, true,
+                                 4, 1024, 4096, 65536, 2u << 20, 512u * 1024 * 1024};
 #endif
 
 // What the functions of one Lua state share.
@@ -100,8 +102,22 @@ int poll(lua_State *L) {
         push(L, event->url);
         push(L, event->address);
         return 6;
+    case Event::Type::Ready:
+        begin("ready");
+        push(L, event->data);
+        return 3;
     case Event::Type::Result:
         begin("result");
+        if (event->trace) {
+            for (const float value : *event->trace) lua_pushnumber(L, value);
+            return 2 + static_cast<int>(event->trace->size());
+        }
+        if (event->sound != nullptr) {
+            lua_pushnumber(L, static_cast<double>(event->sound->frames()) / event->sound->rate);
+            lua_pushnumber(L, event->sound->channels);
+            lua_pushnumber(L, event->sound->rate);
+            return 5;
+        }
         if (event->status) {
             if (*event->status == crypto::kOk) push(L, event->data);
             else lua_pushnil(L);
@@ -295,7 +311,7 @@ int checksum_xxh3(lua_State *L) {
     return 1;
 }
 
-Id check_id(lua_State *L) { return static_cast<Id>(check_integer(L, 1, "id", 1, 4294967295.0)); }
+Id check_id(lua_State *L, int index = 1, const char *name = "id") { return static_cast<Id>(check_integer(L, index, name, 1, 4294967295.0)); }
 
 // of everything with an id
 int tcp_abort(lua_State *L) {
@@ -343,12 +359,12 @@ int tcp_close(lua_State *L) {
 
 #endif
 
-// Reads one field of the options, `read` gets it at the top of the stack. Nothing for nil.
+// Reads one field of the options, which are the last thing on the stack. `read` gets it at the top. Nothing for nil.
 template <typename Read>
-void option(lua_State *L, const char *name, Read read) {
-    lua_getfield(L, 1, name);
+void option(lua_State *L, const char *name, Read read, int table = 1) {
+    lua_getfield(L, table, name);
     if (lua_type(L, -1) != Nil) read(name);
-    lua_settop(L, 1);
+    lua_settop(L, table);
 }
 
 std::uint64_t check_seconds(lua_State *L, const char *name) {
@@ -557,6 +573,199 @@ int server_accept(lua_State *L) {
 
 #endif
 
+// --- sounds
+
+using Part = Runtime::Part;
+
+audio::Vector check_vector(lua_State *L, int index, const char *name) {
+    return {static_cast<float>(check_number(L, index, name)), static_cast<float>(check_number(L, index + 1, name)), static_cast<float>(check_number(L, index + 2, name))};
+}
+
+// options?
+int audio_open(lua_State *L) {
+    audio::Settings settings;
+#if !defined(LUCID_CLIENT)
+    if (!is_menu(L)) settings.output = audio::Output::None;  // nobody sits at a server
+#endif
+    if (!is_none(L, 1)) {
+        if (lua_type(L, 1) != Table) throw Fault("options must be a table");
+        lua_settop(L, 1);
+        option(L, "output", [&](const char *name) {
+            const auto text = check_string(L, -1, name);
+            if (text == "device") settings.output = audio::Output::Device;
+            else if (text == "silent") settings.output = audio::Output::Silent;
+            else if (text == "none") settings.output = audio::Output::None;
+            else throw Fault("output must be device, silent or none");
+        });
+        const auto count = [&](std::uint32_t &out, double most) { return [&out, most, L](const char *name) { out = static_cast<std::uint32_t>(check_integer(L, -1, name, 1, most)); }; };
+        option(L, "sources", count(settings.sources, 256));
+        option(L, "rays", count(settings.rays, 16384));
+        option(L, "bounces", count(settings.bounces, 64));
+        option(L, "samples", count(settings.samples, 256));
+        option(L, "threads", count(settings.threads, 32));
+        option(L, "reverb", [&](const char *) { settings.reverb = lua_toboolean(L, -1) != 0; });
+        option(L, "reverb_time", [&](const char *name) { settings.reverb_time = static_cast<float>(check_number(L, -1, name)); });
+        option(L, "units", [&](const char *name) { settings.units = static_cast<float>(check_number(L, -1, name)); });
+    }
+    Runtime &runtime = self<State>(L).runtime;
+    if (runtime.limits().scenes != Limits{}.scenes) {
+        // what the processor of a player is not used up by
+        settings.sources = std::min(settings.sources, 64u);
+        settings.rays = std::min(settings.rays, 4096u);
+        settings.bounces = std::min(settings.bounces, 16u);
+        settings.samples = std::min(settings.samples, 32u);
+        settings.threads = std::min(settings.threads, 4u);
+        settings.reverb_time = std::min(settings.reverb_time, 4.0f);
+    }
+    return push_job(L, runtime.open_audio(settings));
+}
+
+int audio_close(lua_State *L) {
+    lua_pushboolean(L, self<State>(L).runtime.close_audio(check_id(L, 1, "scene")));
+    return 1;
+}
+
+int audio_decode(lua_State *L) { return push_job(L, self<State>(L).runtime.decode_audio(check_string(L, 1, "data"))); }
+
+int audio_free(lua_State *L) {
+    lua_pushboolean(L, self<State>(L).runtime.free_sound(check_id(L, 1, "sound")));
+    return 1;
+}
+
+double check_property(lua_State *L, int index, const char *name) {
+    if (lua_type(L, index) == Boolean) return lua_toboolean(L, index) != 0 ? 1 : 0;
+    return check_number(L, index, name);
+}
+
+// scene, sound, options?
+int audio_play(lua_State *L) {
+    const Id scene = check_id(L, 1, "scene"), sound = check_id(L, 2, "sound");
+    audio::VoiceSettings settings;
+    if (!is_none(L, 3)) {
+        if (lua_type(L, 3) != Table) throw Fault("options must be a table");
+        lua_settop(L, 3);
+        for (const char *key : {"gain", "pitch", "distance", "range", "reverb", "loop", "paused", "priority", "time"}) {
+            option(L, key, [&](const char *name) { audio::apply(settings, *audio::find_property(name), check_property(L, -1, name)); }, 3);
+        }
+        const auto place = [&](float &out) {
+            return [&settings, &out, L](const char *name) {
+                out = static_cast<float>(check_number(L, -1, name));
+                settings.spatial = true;
+            };
+        };
+        option(L, "x", place(settings.position.x), 3);
+        option(L, "y", place(settings.position.y), 3);
+        option(L, "z", place(settings.position.z), 3);
+    }
+    return push_job(L, self<State>(L).runtime.play_audio(scene, sound, settings));
+}
+
+// Whether the voice still plays, for all functions below.
+template <typename Use>
+int use_audio(lua_State *L, Part part, Use use) {
+    const Id id = check_id(L, 1, "id");
+    audio::Engine *engine = self<State>(L).runtime.find_audio(part, id);
+    if (engine != nullptr) use(*engine, id);
+    lua_pushboolean(L, engine != nullptr);
+    return 1;
+}
+
+// voice, name, value
+int audio_set(lua_State *L) {
+    const auto property = audio::find_property(check_string(L, 2, "name"));
+    if (!property) throw Fault("unknown property");
+    const double value = check_property(L, 3, "value");
+    return use_audio(L, Part::Voice, [&](audio::Engine &engine, Id id) { engine.set(id, *property, value); });
+}
+
+// voice, x, y, z
+int audio_move(lua_State *L) {
+    const audio::Vector position = check_vector(L, 2, "position");
+    return use_audio(L, Part::Voice, [&](audio::Engine &engine, Id id) { engine.move(id, position); });
+}
+
+// voice, fade?
+int audio_stop(lua_State *L) {
+    const double fade = is_none(L, 2) ? 0 : check_number(L, 2, "fade");
+    return use_audio(L, Part::Voice, [&](audio::Engine &engine, Id id) { engine.stop(id, fade); });
+}
+
+int audio_time(lua_State *L) {
+    const Id id = check_id(L, 1, "voice");
+    const audio::Engine *engine = self<State>(L).runtime.find_audio(Part::Voice, id);
+    const auto time = engine == nullptr ? std::nullopt : engine->time(id);
+    if (!time) return 0;
+    lua_pushnumber(L, *time);
+    return 1;
+}
+
+// scene, position, forward, up: 9 numbers
+int audio_listener(lua_State *L) {
+    const audio::Vector position = check_vector(L, 2, "position"), forward = check_vector(L, 5, "forward"), up = check_vector(L, 8, "up");
+    return use_audio(L, Part::Scene, [&](audio::Engine &engine, Id) { engine.set_listener(position, forward, up); });
+}
+
+// scene, name, value
+int audio_tune(lua_State *L) {
+    const auto tuning = audio::find_tuning(check_string(L, 2, "name"));
+    if (!tuning) throw Fault("unknown name");
+    const double value = check_number(L, 3, "value");
+    return use_audio(L, Part::Scene, [&](audio::Engine &engine, Id) { engine.tune(*tuning, value); });
+}
+
+template <typename T>
+std::vector<T> check_array(lua_State *L, int index, const char *name) {
+    const auto bytes = check_string(L, index, name);
+    if (bytes.size() % sizeof(T) != 0) throw Fault(std::string(name) + " must have 4 bytes for each number");
+    std::vector<T> out(bytes.size() / sizeof(T));
+    if (!out.empty()) std::memcpy(out.data(), bytes.data(), bytes.size());
+    return out;
+}
+
+// scene, vertices, triangles, materials, values, movable?
+int audio_mesh(lua_State *L) {
+    const Id scene = check_id(L, 1, "scene");
+    audio::Mesh mesh;
+    mesh.vertices = check_array<float>(L, 2, "vertices");
+    mesh.triangles = check_array<std::int32_t>(L, 3, "triangles");
+    mesh.materials = check_array<std::int32_t>(L, 4, "materials");
+    mesh.values = check_array<float>(L, 5, "values");
+    mesh.movable = lua_toboolean(L, 6) != 0;
+    if (std::string error = audio::check(mesh); !error.empty()) throw Fault(error);
+    return push_job(L, self<State>(L).runtime.add_mesh(scene, std::move(mesh)));
+}
+
+// mesh, 12 numbers
+int audio_place(lua_State *L) {
+    std::array<float, 12> matrix{};
+    for (std::size_t i = 0; i < matrix.size(); ++i) matrix[i] = static_cast<float>(check_number(L, static_cast<int>(i) + 2, "matrix"));
+    return use_audio(L, Part::Mesh, [&](audio::Engine &engine, Id id) { engine.place(id, matrix); });
+}
+
+int audio_remove(lua_State *L) {
+    lua_pushboolean(L, self<State>(L).runtime.remove_mesh(check_id(L, 1, "mesh")));
+    return 1;
+}
+
+// scene, from, to: 6 numbers
+int audio_trace(lua_State *L) {
+    const Id scene = check_id(L, 1, "scene");
+    const audio::Vector from = check_vector(L, 2, "from");
+    return push_job(L, self<State>(L).runtime.trace_audio(scene, from, check_vector(L, 5, "to")));
+}
+
+// scene, frames: float32 left and right by turns, nothing if the scene is not ready or has an output.
+int audio_render(lua_State *L) {
+    const Id scene = check_id(L, 1, "scene");
+    const auto frames = static_cast<std::size_t>(check_integer(L, 2, "frames", 1, audio::kRate));
+    audio::Engine *engine = self<State>(L).runtime.find_audio(Part::Scene, scene);
+    if (engine == nullptr) return 0;
+    std::vector<float> samples(frames * 2);
+    if (!engine->render(samples.data(), frames)) return 0;
+    push(L, {reinterpret_cast<const char *>(samples.data()), samples.size() * sizeof(float)});
+    return 1;
+}
+
 // operation, path, data or target?, offset?, length?
 files::Request check_file(lua_State *L) {
     using files::Operation;
@@ -667,7 +876,7 @@ int registry(lua_State *L) {
 }
 
 void push_library(lua_State *L, State *state) {
-    lua_createtable(L, 0, 13);
+    lua_createtable(L, 0, 14);
     lua_pushnumber(L, kVersion);
     lua_setfield(L, -2, "version");
     set_function<poll>(L, "poll", state);
@@ -690,6 +899,25 @@ void push_library(lua_State *L, State *state) {
     lua_createtable(L, 0, 1);
     set_function<image_convert>(L, "convert", state);
     lua_setfield(L, -2, "image");
+
+    lua_createtable(L, 0, 16);
+    set_function<audio_open>(L, "open", state);
+    set_function<audio_close>(L, "close", state);
+    set_function<audio_decode>(L, "decode", state);
+    set_function<audio_free>(L, "free", state);
+    set_function<audio_play>(L, "play", state);
+    set_function<audio_set>(L, "set", state);
+    set_function<audio_move>(L, "move", state);
+    set_function<audio_stop>(L, "stop", state);
+    set_function<audio_time>(L, "time", state);
+    set_function<audio_listener>(L, "listener", state);
+    set_function<audio_tune>(L, "tune", state);
+    set_function<audio_mesh>(L, "mesh", state);
+    set_function<audio_place>(L, "place", state);
+    set_function<audio_remove>(L, "remove", state);
+    set_function<audio_trace>(L, "trace", state);
+    set_function<audio_render>(L, "render", state);
+    lua_setfield(L, -2, "audio");
 
     // only if its library is there
     if (shader::available()) {

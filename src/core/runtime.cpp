@@ -91,6 +91,7 @@ Runtime::Runtime() : read_buffer_(64 * 1024) {
 }
 
 Runtime::~Runtime() {
+    scenes_.clear();
     workers_.reset();  // jobs emit events, the loop still has to be there
     file_workers_.reset();  // everything is written
     if (!loop_ready_) return;
@@ -148,6 +149,7 @@ std::optional<Event> Runtime::poll() {
         if (event.type == Event::Type::Close || event.type == Event::Type::Result) {
             results_ -= event.held;
             if (known_.erase(event.id) == 0) continue;
+            on_audio(event);
             return event;
         }
         if (event.type == Event::Type::Accept) {
@@ -328,6 +330,12 @@ bool Runtime::send(Id id, std::string data) {
 
 bool Runtime::close(Id id, bool abort) {
     if (usable(id) == nullptr) return false;
+    if (scenes_.contains(id)) return close_audio(id);
+    if (members_.contains(id)) {
+        // a trace is over soon anyway
+        if (audio::Engine *engine = find_audio(Part::Voice, id)) engine->stop(id, 0);
+        return true;
+    }
     known_[id].closing = true;
     post([this, id, abort] { end_socket(id, abort); });
     return true;
@@ -474,7 +482,7 @@ Id Runtime::start(std::size_t input, std::function<void(Event &event, const Work
             Event event{Event::Type::Result};
             event.id = id;
             body(event, stop);
-            event.held = event.data.size() + kJobSize;
+            event.held = event.data.size() + (event.sound == nullptr ? 0 : event.sound->size()) + kJobSize;
             results_ += event.held;
             waiting_ -= size;
             emit(std::move(event));

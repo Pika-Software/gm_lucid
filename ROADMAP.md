@@ -53,7 +53,7 @@ Steps:
 - [x] Benchmark against the physics of the engine
 - [x] Core: worlds, shapes, bodies, rays and sweeps, limits, fuzzer. `lucid.physics`
 - [x] Scenes of Dreamwork on it, `std/ecs/physics_lucid.lua`: ground of levels, displacements, props, holes, edits. Ground is loaded in groups around awake bodies. Bodies that sleep for 5 seconds are parked: they are walls until something comes near, 5 seconds later their ground goes too
-- [ ] Lifts and doors with a player, rising ground that pushes. Crates and stacks ride and get pushed already
+- [ ] Lifts and doors with a player, rising ground that pushes. Crates and stacks ride and get pushed already. The physics push with the mass and speed of both, the force that `source_movement` makes up in Lua goes
 - [ ] Portals: `PhysicsSystem::SetSimCollideBodyVsBody` replaces the collision of two bodies, so a wall can be open only inside of the frame. Stacks across a portal first, they are the hard case
 - [ ] Clients simulate around the player
 - [ ] Joints, ragdolls, vehicles, floating

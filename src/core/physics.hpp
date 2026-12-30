@@ -217,6 +217,10 @@ public:
     // Brings back places, speeds, rest and what the solver knows: the same steps give the same bits again. What code changed since then
     // stays: properties, shapes, gravity, targets of pull(), new and removed bodies. New ones stay where they are. `false` without this number.
     bool restore(std::int64_t number);
+    // Goes back to the number, takes over better known places, speeds and rest ( like find() tells them ), and repeats everything since then:
+    // step(), place(), carry(), follow(), wake(), sleep(), speeds, pushes and forces. All later numbers are saved again. New bodies stay as
+    // they are now, contacts() has nothing from the past. `false` without this number or if too much happened since then.
+    bool correct(std::int64_t number, const std::vector<State> &states);
     std::size_t saved() const;  // bytes of all numbers
 
     // The nearest hit on the way from `from` to `from + way`.

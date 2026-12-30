@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <map>
 #include <string>
@@ -1236,11 +1237,139 @@ void rewind_changes() {
     CHECK_NEAR(place.at(again).position.x, 900, 0.01);
 }
 
+// The same story again without anything new has to end the same, with a wrong body it ends right.
+void correct_same() {
+    Story story(0);
+    World &world = *story.place.world;
+    std::uint64_t wanted = 0;
+    std::vector<State> states;
+    for (int tick = 0; tick < 120; ++tick) {
+        world.save(tick, 32);
+        if (tick == 100) {
+            for (const Id id : story.ids) states.push_back(story.place.at(id));
+        }
+        story.step(tick);
+    }
+    wanted = story.hash();
+    CHECK(!world.correct(80, {}) && !world.correct(121, {}));
+    CHECK(world.correct(110, {}) && story.hash() == wanted);
+    CHECK(world.correct(100, states) && story.hash() == wanted);
+    CHECK(world.contacts().empty());
+
+    // one is moved away at 100, the right states bring everything back
+    CHECK(world.restore(100));
+    CHECK(world.place(story.ids[30], {500, 0, 300}, {}));
+    for (int tick = 100; tick < 120; ++tick) {
+        if (tick > 100) world.save(tick, 32);
+        story.step(tick);
+    }
+    CHECK(story.hash() != wanted);
+}
+
+// A player with a delay: the server gets every step `delay` ticks later, and its places come back after the same time.
+struct Pair {
+    explicit Pair(int ticks, int every) : delay(ticks), interval(every), client(here, {0, 0, 0}), server(there, {0, 0, 0}) {
+        here.floor();
+        there.floor();
+    }
+    void add(const ShapePtr &shape, Vector position, float mass = 0) {
+        BodySettings settings = body(shape, position);
+        settings.mass = mass;
+        crates.emplace_back(here.world->add(settings), there.world->add(settings));
+    }
+    // `server_only` is what the client can not know
+    template <typename Function>
+    void tick(float wish, const Function &server_only) {
+        // the client: news first, then its own step
+        if (!news.empty() && news.front().arrives <= now) {
+            const News &last = news.front();
+            std::map<Id, Vector> before;
+            for (const auto &[mine, other] : crates) before[mine] = here.at(mine).position;
+            if (last.own >= 0) {
+                if (here.world->correct(last.own, last.states)) ++corrections;
+                for (const auto &[mine, other] : crates) {
+                    const Vector a = before[mine], b = here.at(mine).position;
+                    worst = std::max(worst, std::hypot(a.x - b.x, a.y - b.y, a.z - b.z));
+                }
+            }
+            news.pop_front();
+        }
+        client.step(wish);
+        here.world->save(now, 64);
+        steps.emplace_back(client.at, last_walk(wish));
+
+        // the server: the step of the client from `delay` ticks ago
+        const int own = now - delay;
+        if (own >= 0) {
+            const auto &[at, push] = steps[static_cast<std::size_t>(own)];
+            there.world->follow(server.body, {at, push, server.force});
+        }
+        server_only(*there.world, now);
+        there.world->step(kTick, 1);
+        if (own >= 0 && now % interval == 0) {
+            News next{now + delay, own, {}};
+            for (const auto &[mine, other] : crates) {
+                State state = there.at(other);
+                state.body = mine;
+                next.states.push_back(state);
+            }
+            news.push_back(std::move(next));
+        }
+        ++now;
+    }
+    std::optional<Vector> last_walk(float wish) const {
+        const auto hit = here.world->sweep_box({-16, -16, 18}, {16, 16, 72}, client.at, {wish * kTick + 0.5f, 0, 0}, {~0u, {client.body}});
+        return hit ? std::optional<Vector>({wish, 0, 0}) : std::nullopt;
+    }
+    // the largest distance to the server when both had the same steps
+    float apart() {
+        float most = 0;
+        for (const auto &[mine, other] : crates) {
+            const Vector a = here.at(mine).position, b = there.at(other).position;
+            most = std::max(most, std::hypot(a.x - b.x, a.y - b.y, a.z - b.z));
+        }
+        return most;
+    }
+    struct News {
+        int arrives, own;
+        std::vector<State> states;
+    };
+    int delay, interval, now = 0, corrections = 0;
+    float worst = 0;  // how far a correction moved something
+    Place here, there;
+    Walker client, server;
+    std::vector<std::pair<Id, Id>> crates;
+    std::vector<std::pair<Vector, std::optional<Vector>>> steps;
+    std::deque<News> news;
+};
+
+// The client guesses what it pushes: with a delay of 100 and 200 ms nothing is corrected as long as only the player touches it.
+void guess() {
+    for (const int delay : {4, 7}) {
+        Pair pair(delay, 4);
+        for (int i = 0; i < 4; ++i) pair.add(cube(20), {90, 0, 20 + static_cast<float>(i) * 40}, 30);
+        pair.add(cube(20), {300, 5, 20}, 50);
+        for (int i = 0; i < 260; ++i) pair.tick(i < 20 ? 0.0f : i < 160 ? 200.0f : 0.0f, [](World &, int) {});
+        std::printf("    delay %d + %d ticks, pushing: %d corrections, the largest %.2f units, %.2f apart at the end\n", delay, delay, pair.corrections, pair.worst, pair.apart());
+        CHECK(pair.corrections > 50 && pair.worst < 2 && pair.apart() < 0.5f);
+
+        // somebody else kicks one on the server
+        pair.worst = 0;
+        for (int i = 0; i < 260; ++i) {
+            pair.tick(0, [&](World &world, int) {
+                if (i == 20) world.push(pair.crates[4].second, {0, 9000, 6000}, std::nullopt);
+            });
+        }
+        std::printf("    delay %d + %d ticks, a kick of somebody else: the largest %.2f units, %.2f apart at the end\n", delay, delay, pair.worst, pair.apart());
+        CHECK(pair.worst > 2 && pair.worst < 60 && pair.apart() < 0.5f);
+    }
+}
+
 // How much time and memory it takes to go back 8 ticks.
 void rewind_cost() {
     for (const int count : {50, 200, 1000}) {
         Story story(0, count);
-        double save = 0, back = 0, step = 0;
+        double save = 0, back = 0, step = 0, again = 0;
         const auto spent = [](double &sum, const auto &what) {
             const auto start = Clock::now();
             what();
@@ -1252,7 +1381,12 @@ void rewind_cost() {
         }
         const double bytes = static_cast<double>(story.place.world->saved()) / 8 / 1024;
         for (int i = 0; i < 50; ++i) spent(back, [&] { story.place.world->restore(293); });
-        std::printf("  %4d bodies: save %.3f ms, restore %.3f ms, a step %.3f ms, %.0f KiB\n", count, save / 300, back / 50, step / 300, bytes);
+        for (int tick = 293; tick < 300; ++tick) {
+            story.place.world->save(tick, 8);
+            story.step(tick);
+        }
+        for (int i = 0; i < 20; ++i) spent(again, [&] { CHECK(story.place.world->correct(293, {})); });
+        std::printf("  %4d bodies: save %.3f ms, restore %.3f ms, a step %.3f ms, %.0f KiB, 7 ticks again %.2f ms\n", count, save / 300, back / 50, step / 300, bytes, again / 20);
     }
 }
 
@@ -1315,7 +1449,7 @@ void memory() {
 
 const std::pair<const char *, void (*)()> kTests[] = {
     {"shapes", shapes}, {"fall", fall}, {"tower", tower}, {"velocity", velocity}, {"gravity", gravity}, {"weak_gravity", weak_gravity}, {"lift", lift}, {"far_away", far_away}, {"ride", ride}, {"ride_drag", ride_drag}, {"ride_ends", ride_ends}, {"follow_free", follow_free}, {"follow_push", follow_push}, {"follow_struck", follow_struck}, {"follow_taken", follow_taken}, {"parked", parked}, {"pull", pull}, {"properties", properties},
-    {"bounce", bounce}, {"fast", fast}, {"layers", layers}, {"rays", rays}, {"sweeps", sweeps}, {"limits", limits}, {"short_steps", short_steps}, {"same", same}, {"rewind_same", rewind_same}, {"rewind_changes", rewind_changes}, {"rewind_cost", rewind_cost},
+    {"bounce", bounce}, {"fast", fast}, {"layers", layers}, {"rays", rays}, {"sweeps", sweeps}, {"limits", limits}, {"short_steps", short_steps}, {"same", same}, {"rewind_same", rewind_same}, {"rewind_changes", rewind_changes}, {"rewind_cost", rewind_cost}, {"correct_same", correct_same}, {"guess", guess},
 };
 
 }  // namespace

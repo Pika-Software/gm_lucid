@@ -92,7 +92,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *input, std::size_t siz
     std::vector<State> states;
     int steps = 0;
     while (!in.empty()) {
-        const std::uint8_t what = in.byte() % 26;
+        const std::uint8_t what = in.byte() % 27;
         const Id body = bodies[in.byte() % bodies.size()];
         const ShapePtr shape = shapes.empty() ? nullptr : shapes[in.byte() % shapes.size()];
         const Filter filter{what % 2 == 0 ? ~0u : in.byte(), {body}};
@@ -153,6 +153,20 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *input, std::size_t siz
             break;
         case 24: world->save(in.byte() % 8, 1 + in.byte() % 4); break;
         case 25: world->restore(in.byte() % 8); break;
+        case 26: {
+            const int number = in.byte() % 8;
+            std::vector<State> known(in.byte() % 4);
+            for (State &state : known) {
+                state.body = bodies[in.byte() % bodies.size()];
+                state.change = in.byte() % 4 == 0 ? State::Change::Slept : State::Change::Moved;
+                state.position = in.vector();
+                state.rotation = in.rotation();
+                state.velocity = in.vector();
+                state.spin = in.vector();
+            }
+            world->correct(number, known);
+            break;
+        }
         case 18: world->tune(static_cast<Tuning>(in.byte() % 7), static_cast<double>(in.number())); break;
         case 19: check(world->ray(in.vector(), in.vector(), filter), *world); break;
         case 20:

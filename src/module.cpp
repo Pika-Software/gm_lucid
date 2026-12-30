@@ -31,7 +31,7 @@ namespace {
 using namespace lua;
 
 // The protocol of the `lucid` table. Raise it when Dreamwork has to know about a change.
-constexpr int kVersion = 8;
+constexpr int kVersion = 9;
 
 #if defined(LUCID_CLIENT)
 // Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
@@ -1283,6 +1283,41 @@ int physics_restore(lua_State *L) {
     return 1;
 }
 
+// world, number, numbers, how many bodies -> is it known. The numbers are like the ones of moved()
+int physics_correct(lua_State *L) {
+    physics::World &world = check_world(L);
+    const auto number = static_cast<std::int64_t>(check_integer(L, 2, "number", 0, 9007199254740991));
+    if (lua_type(L, 3) != Table) throw Fault("numbers must be a table");
+    const auto count = static_cast<int>(check_integer(L, 4, "count", 0, 65536));
+    lua_settop(L, 4);
+    std::vector<physics::State> states(static_cast<std::size_t>(count));
+    int at = 0;
+    const auto next = [&] {
+        lua_rawgeti(L, 3, ++at);
+        const double value = check_number(L, 5, "numbers");
+        lua_settop(L, 4);
+        return static_cast<float>(value);
+    };
+    const auto next_vector = [&] {
+        const float x = next(), y = next(), z = next();
+        return physics::Vector{x, y, z};
+    };
+    for (physics::State &state : states) {
+        lua_rawgeti(L, 3, ++at);
+        state.body = check_id(L, 5, "numbers");
+        lua_settop(L, 4);
+        state.change = next() == 0 ? physics::State::Change::Moved : physics::State::Change::Slept;
+        state.position = next_vector();
+        const float w = next(), x = next(), y = next(), z = next();
+        state.rotation = {x, y, z, w};
+        state.velocity = next_vector();
+        state.spin = next_vector();
+        if (!physics::is_usable(state.position) || !physics::is_usable(state.rotation) || !physics::is_usable(state.velocity) || !physics::is_usable(state.spin)) throw Fault("numbers are not usable");
+    }
+    lua_pushboolean(L, world.correct(number, states));
+    return 1;
+}
+
 // world, numbers -> how many contacts. 9 numbers for each: first, second, position, normal, speed
 int physics_contacts(lua_State *L) {
     const physics::World &world = check_world(L);
@@ -1553,6 +1588,7 @@ void push_library(lua_State *L, State *state) {
     set_function<physics_moved>(L, "moved", state);
     set_function<physics_save>(L, "save", state);
     set_function<physics_restore>(L, "restore", state);
+    set_function<physics_correct>(L, "correct", state);
     set_function<physics_contacts>(L, "contacts", state);
     set_function<physics_ray>(L, "ray", state);
     set_function<physics_sweep>(L, "sweep", state);

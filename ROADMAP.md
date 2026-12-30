@@ -53,9 +53,11 @@ Steps:
 - [x] Benchmark against the physics of the engine
 - [x] Core: worlds, shapes, bodies, rays and sweeps, limits, fuzzer. `lucid.physics`
 - [x] Scenes of Dreamwork on it, `std/ecs/physics_lucid.lua`: ground of levels, displacements, props, holes, edits. Ground is loaded in groups around awake bodies. Bodies that sleep for 5 seconds are parked: they are walls until something comes near, 5 seconds later their ground goes too
-- [ ] Lifts and doors with a player, rising ground that pushes. Crates and stacks ride and get pushed already. The physics push with the mass and speed of both, the force that `source_movement` makes up in Lua goes
+- [x] The body of a player, `lucid.physics.follow`, `Body:follow`: a body with a mass that goes where the movement code says. The masses and speeds of both decide what a push or a hit does, `push_force` only limits the legs. The movement returns how much of a hit it took, else the body runs ahead of the player. The ground, walls and lifts stop the player in the movement code, not here. The body starts at the height of a step, so crates of 20 to 24 units tip over instead of sliding
+- [ ] Rising ground that pushes, the weight of a player on what they stand on
+- [ ] The old pushing of `source_movement` ( `push`, the smaller `Shadow` ) is only for servers without `lucid`
 - [ ] Portals: `PhysicsSystem::SetSimCollideBodyVsBody` replaces the collision of two bodies, so a wall can be open only inside of the frame. Stacks across a portal first, they are the hard case
-- [ ] Clients simulate around the player
+- [ ] Clients simulate around the player. Idea of the owner, 2026-12-30: everything around that no other player and no code of the server holds is simulated by the client, other players are guessed from their speed and keys. It needs the state of a world to be saved and restored, to repeat some ticks after a wrong guess
 - [ ] Joints, ragdolls, vehicles, floating
 
 Benchmark, boxes of 40 units on a flat floor, one thread, Ryzen 5900X, `dw-tests/gmod/lucid/bench_physics.lua` ( mean of the first 200 ticks ):

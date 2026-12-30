@@ -31,7 +31,7 @@ namespace {
 using namespace lua;
 
 // The protocol of the `lucid` table. Raise it when Dreamwork has to know about a change.
-constexpr int kVersion = 6;
+constexpr int kVersion = 7;
 
 #if defined(LUCID_CLIENT)
 // Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
@@ -1165,6 +1165,26 @@ int physics_pull(lua_State *L) {
     return use_body(L, [&](physics::World &world, Id body) { return world.pull(body, target); });
 }
 
+// world, body, position, force, push?, taken?
+int physics_follow(lua_State *L) {
+    physics::Walk walk;
+    walk.position = check_place(L, 3, "position");
+    const double force = check_number(L, 6, "force");
+    if (!(force >= 0)) throw Fault("force must not be negative");
+    walk.force = static_cast<float>(std::min(force, 1e12));
+    walk.push = maybe_place(L, 7, "push");
+    walk.taken = maybe_place(L, 10, "taken").value_or(physics::Vector{});
+    return use_body(L, [&](physics::World &world, Id body) { return world.follow(body, walk); });
+}
+
+// world, body -> x, y, z or nothing
+int physics_struck(lua_State *L) {
+    const auto change = check_world(L).struck(check_id(L, 2, "body"));
+    if (!change) return 0;
+    for (const float value : {change->x, change->y, change->z}) lua_pushnumber(L, value);
+    return 3;
+}
+
 int physics_release(lua_State *L) {
     return use_body(L, [](physics::World &world, Id body) { return world.release(body); });
 }
@@ -1505,6 +1525,8 @@ void push_library(lua_State *L, State *state) {
     set_function<physics_force>(L, "force", state);
     set_function<physics_gravity>(L, "gravity", state);
     set_function<physics_pull>(L, "pull", state);
+    set_function<physics_follow>(L, "follow", state);
+    set_function<physics_struck>(L, "struck", state);
     set_function<physics_release>(L, "release", state);
     set_function<physics_wake>(L, "wake", state);
     set_function<physics_sleep>(L, "sleep", state);

@@ -111,6 +111,14 @@ struct Target {
     float max_force = 0;          // kilograms * units per second², 0: no limit
 };
 
+// The next step of somebody who walks, see follow().
+struct Walk {
+    Vector position{};            // where the walker is now
+    std::optional<Vector> push{}; // the speed it would like to have if something is in its way
+    float force = 0;              // how strong its legs are, kilograms * units per second²
+    Vector taken{};               // how much of struck() became speed of the walker since the last step
+};
+
 struct State {
     enum class Change : std::uint8_t {
         Moved,
@@ -182,6 +190,12 @@ public:
     bool force(Id body, const Vector &force, const std::optional<Vector> &position);  // for the next step
     bool set_gravity(Id body, const std::optional<Vector> &gravity);
     bool pull(Id body, const Target &target);
+    // The body of a walker that other code moves: call it for every step. It never turns or falls. How the walker gets faster by itself
+    // costs nothing. With something in its way the masses and speeds of both decide, and only `force` brings it back to its way.
+    // It holds what lies on it, whatever that weighs. release() ends it.
+    bool follow(Id body, const Walk &walk);
+    // How much others changed the speed of a body that follows in the last step(), units per second.
+    std::optional<Vector> struck(Id body) const;
     bool release(Id body);
     bool wake(Id body);
     bool sleep(Id body);

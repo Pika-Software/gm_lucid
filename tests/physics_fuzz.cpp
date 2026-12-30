@@ -144,7 +144,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *input, std::size_t siz
             break;
         }
         case 17:
-            if (in.byte() % 2 == 0) world->release(body);
+            if (in.byte() % 2 == 0) {
+                const Walk walk{in.vector(), in.byte() % 2 == 0 ? std::nullopt : std::optional<Vector>(in.vector()), in.positive(), in.vector()};
+                if (world->follow(body, walk) != world->struck(body).has_value()) std::abort();
+            } else if (in.byte() % 2 == 0) world->release(body);
             else if (in.byte() % 2 == 0) world->wake(body);
             else world->sleep(body);
             break;

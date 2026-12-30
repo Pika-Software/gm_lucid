@@ -264,7 +264,12 @@ struct Drive {
     bool carried = false, arrived = false;
     float time = 0;
 
-    bool empty() const { return !gravity && !pushed && !pulled && !carried; }
+    bool follows = false, blocked = false;  // with `goal` and `max_force`
+    JPH::Vec3 mark = JPH::Vec3::sZero();    // where the walker is in this part of a step, in the end at the goal
+    JPH::Vec3 wish = JPH::Vec3::sZero(), way = JPH::Vec3::sZero(), sent = JPH::Vec3::sZero(), struck = JPH::Vec3::sZero();
+    JPH::Vec3 taken = JPH::Vec3::sZero();  // for one step
+
+    bool empty() const { return !gravity && !pushed && !pulled && !carried && !follows; }
 };
 
 // So fast that it can still stop there with this acceleration.
@@ -310,6 +315,42 @@ void pull_body(JPH::Body &body, const Drive &drive, JPH::Vec3Arg gravity, float 
     }
     // at its place it may sleep, stuck behind something it may not
     if (distance > 0.5f / kMeter || angle > 0.01f) body.ResetSleepTimer();
+}
+
+// `way` is how fast the walker went by itself, `sent` how fast it would go if it did nothing.
+void follow_walker(JPH::Body &body, Drive &drive, JPH::Vec3Arg gravity, float time) {
+    const JPH::Vec3 velocity = body.GetLinearVelocity();
+    JPH::Vec3 behind = drive.mark + body.GetShape()->GetCenterOfMass() - JPH::Vec3(body.GetCenterOfMassPosition());
+    drive.mark += drive.way * time;
+    JPH::Vec3 next = velocity;
+    // with something in the way it keeps its speed: that is what hits the thing
+    if (!drive.blocked) {
+        const JPH::Vec3 change = drive.way - drive.sent;
+        // what others changed already is not added again
+        if (const float square = change.LengthSq(); square > 1e-10f) next += change * std::clamp((drive.way - velocity).Dot(change) / square, 0.0f, 1.0f);
+    }
+    // it holds whatever lies on it
+    const float weight = gravity.Length();
+    const JPH::Vec3 up = weight > 1e-6f ? gravity / -weight : JPH::Vec3::sZero();
+    const float lifted = std::max((drive.way + behind / time - next).Dot(up), 0.0f);
+    if (lifted > 0) {
+        next += up * lifted;
+        behind -= up * std::max(behind.Dot(up), 0.0f);
+    }
+    // the walker comes after the thing it pushes, so its body is ahead
+    if (drive.blocked) {
+        const float square = drive.wish.LengthSq(), ahead = behind.Dot(drive.wish);
+        if (ahead < 0 && square > 1e-10f) behind -= drive.wish * (ahead / square);
+    }
+    const float acceleration = drive.max_force * body.GetMotionProperties()->GetInverseMass();
+    const float distance = behind.Length();
+    JPH::Vec3 missing = (drive.blocked ? drive.wish : drive.way) - next;
+    if (distance > 1e-6f) missing += behind * (approach_speed(distance, kMostSpeed, acceleration, time) / distance);
+    if (lifted > 0) missing -= up * std::min(missing.Dot(up), 0.0f);
+    limit(missing, acceleration * time);
+    body.SetLinearVelocityClamped(next + missing);
+    body.SetAngularVelocity(JPH::Vec3::sZero());
+    drive.sent = drive.way;
 }
 
 // The mass and how hard it is to turn. Jolt would divide by zero for a needle and take a ball of a meter for something small.
@@ -664,7 +705,7 @@ struct World::Inner {
             for (const auto &hit : hits.mHits) {
                 const JPH::Body *body = find(hit.mBodyID2.GetIndexAndSequenceNumber() + 1);
                 const auto drive = drives.find(hit.mBodyID2.GetIndexAndSequenceNumber() + 1);
-                if (drive != drives.end() && drive->second.pulled) continue;
+                if (drive != drives.end() && (drive->second.pulled || drive->second.follows)) continue;
                 const JPH::Vec3 down = drive == drives.end() ? system.GetGravity() * body->GetMotionProperties()->GetGravityFactor() : gravity_of(*body, drive->second);
                 const JPH::Vec3 side = hit.mPenetrationAxis;  // out of the lower one
                 if (-side.Dot(down) > 0.5f * side.Length() * down.Length()) found.push_back(hit.mBodyID2);
@@ -736,6 +777,9 @@ struct World::Inner {
             }
             if (drive.carried && body->IsKinematic()) {
                 carry(*body, drive, time);
+            } else if (body->IsDynamic() && body->IsActive() && drive.follows) {
+                follow_walker(*body, drive, drive.gravity.value_or(system.GetGravity()), time);
+                drive.struck -= body->GetLinearVelocity();
             } else if (body->IsDynamic() && body->IsActive()) {
                 if (drive.pulled) pull_body(*body, drive, gravity_of(*body, drive), time);
                 if (drive.gravity) {
@@ -964,6 +1008,7 @@ bool World::place(Id id, const Vector &position, const Rotation &rotation) {
     const JPH::AABox before = body->GetWorldSpaceBounds();
     const auto drive = inner_->drives.find(id);
     if (drive != inner_->drives.end() && drive->second.carried) drive->second.arrived = true;
+    if (drive != inner_->drives.end() && drive->second.follows) drive->second.mark = drive->second.goal = meters(position);
     inner_->bodies().SetPositionAndRotation(body->GetID(), meters(position), quat(rotation), body->IsStatic() ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
     inner_->wake_around(before);
     inner_->wake_around(body->GetWorldSpaceBounds());
@@ -1027,7 +1072,7 @@ bool World::set_gravity(Id id, const std::optional<Vector> &gravity) {
     if (body == nullptr) return false;
     Drive &drive = inner_->drives[id];
     drive.gravity = gravity ? std::optional<JPH::Vec3>(meters(*gravity)) : std::nullopt;
-    body->GetMotionProperties()->SetGravityFactor(gravity ? 0.0f : 1.0f);
+    body->GetMotionProperties()->SetGravityFactor(gravity || drive.follows ? 0.0f : 1.0f);
     inner_->forget_drive(id);
     inner_->bodies().ActivateBody(body->GetID());
     return true;
@@ -1036,6 +1081,7 @@ bool World::set_gravity(Id id, const std::optional<Vector> &gravity) {
 bool World::pull(Id id, const Target &target) {
     JPH::Body *body = inner_->find_dynamic(id);
     if (body == nullptr) return false;
+    if (const auto found = inner_->drives.find(id); found != inner_->drives.end() && found->second.follows) release(id);
     Drive &drive = inner_->drives[id];
     drive.pulled = true;
     drive.goal = meters(target.position);
@@ -1047,13 +1093,49 @@ bool World::pull(Id id, const Target &target) {
     return true;
 }
 
+bool World::follow(Id id, const Walk &walk) {
+    JPH::Body *body = inner_->find_dynamic(id);
+    if (body == nullptr) return false;
+    Drive &drive = inner_->drives[id];
+    if (!drive.follows) {
+        drive.follows = true;
+        drive.pulled = false;
+        drive.sent = body->GetLinearVelocity();
+        drive.mark = JPH::Vec3(body->GetPosition());
+        body->GetMotionProperties()->SetGravityFactor(0);
+        body->GetMotionProperties()->SetLinearDamping(0);
+    }
+    // another shape or mass sets it again
+    body->GetMotionProperties()->SetInverseInertia(JPH::Vec3::sZero(), JPH::Quat::sIdentity());
+    drive.goal = meters(walk.position);
+    drive.blocked = walk.push.has_value();
+    drive.wish = drive.blocked ? meters(*walk.push) : JPH::Vec3::sZero();
+    limit(drive.wish, kMostSpeed);
+    drive.max_force = std::clamp(walk.force / kMeter, 0.0f, kMostForce);
+    drive.taken = meters(walk.taken);
+    limit(drive.taken, kMostSpeed);
+    inner_->bodies().ActivateBody(body->GetID());
+    return true;
+}
+
+std::optional<Vector> World::struck(Id id) const {
+    const auto found = inner_->drives.find(id);
+    if (found == inner_->drives.end() || !found->second.follows) return std::nullopt;
+    return units(found->second.struck);
+}
+
 bool World::release(Id id) {
     const auto found = inner_->drives.find(id);
-    if (found == inner_->drives.end() || !found->second.pulled) return false;
-    found->second.pulled = false;
+    if (found == inner_->drives.end() || !(found->second.pulled || found->second.follows)) return false;
+    JPH::Body *body = inner_->find_dynamic(id);
+    if (found->second.follows && body != nullptr) {
+        body->GetMotionProperties()->SetGravityFactor(found->second.gravity ? 0.0f : 1.0f);
+        set_mass(*body, 1 / body->GetMotionProperties()->GetInverseMass());
+    }
+    found->second.pulled = found->second.follows = false;
     inner_->forget_drive(id);
     // it can be at rest in the air
-    if (JPH::Body *body = inner_->find_dynamic(id)) inner_->bodies().ActivateBody(body->GetID());
+    if (body != nullptr) inner_->bodies().ActivateBody(body->GetID());
     return true;
 }
 
@@ -1109,11 +1191,23 @@ Step World::step(float seconds, int parts) {
     if (!(seconds > 0)) return result;
     const float time = std::min(seconds, 1.0f) / static_cast<float>(std::max(parts, 1));
     const std::vector<JPH::BodyID> before = std::move(inner.active);
+    for (auto &[id, drive] : inner.drives) {
+        if (!drive.follows) continue;
+        drive.way = (drive.goal - drive.mark) / std::min(seconds, 1.0f);
+        drive.struck = JPH::Vec3::sZero();
+        drive.sent += drive.taken;
+        drive.taken = JPH::Vec3::sZero();
+    }
     for (int part = 0; part < std::max(parts, 1); ++part) {
         inner.drive(time);
         const auto error = inner.system.Update(time, 1, &inner.shared.scratch, &inner.shared.jobs(inner.system.GetNumActiveBodies(JPH::EBodyType::RigidBody)));
         inner.shared.scratch.settle();
         if (error != JPH::EPhysicsUpdateError::None) result.overflow = true;
+        for (auto &[id, drive] : inner.drives) {
+            const JPH::Body *body = drive.follows ? inner.find_dynamic(id) : nullptr;
+            if (body != nullptr && body->IsActive()) drive.struck += body->GetLinearVelocity();
+            else drive.struck = JPH::Vec3::sZero();
+        }
     }
     inner.listener.settle();
     for (auto entry = inner.drives.begin(); entry != inner.drives.end();) {

@@ -533,6 +533,134 @@ void ride_ends() {
     CHECK_NEAR(place.at(crate).velocity.x, -198, 5);
 }
 
+// Somebody who walks along x like code would do it: something solid stops them, and they are carried by nothing.
+struct Walker {
+    Place &place;
+    Id body = 0;
+    Vector at{};
+    float speed = 0;
+    float force = 40000;
+
+    Walker(Place &in, Vector start) : place(in), at(start) {
+        BodySettings settings = ::body(box({-16, -16, 18}, {16, 16, 72.5f}), start);
+        settings.mass = 80;
+        settings.layers = 4;
+        settings.mask = 1;
+        settings.damping = 0;
+        body = place.world->add(settings);
+    }
+    // one step with the speed the legs want to have
+    Vector step(float wish, int parts = 1) {
+        const float way = wish * kTick;
+        const auto hit = place.world->sweep_box({-16, -16, 18}, {16, 16, 72}, at, {way + 0.5f, 0, 0}, {~0u, {body}});
+        const float free = hit ? std::max(hit->fraction * (way + 0.5f) - 0.05f, 0.0f) : way;
+        at.x += std::min(free, way);
+        place.world->follow(body, {at, free < way ? std::optional<Vector>({wish, 0, 0}) : std::nullopt, force});
+        place.world->step(kTick, parts);
+        return *place.world->struck(body);
+    }
+};
+
+// The body of a walker is where they are, also when they start, stop and jump at once. Nothing strikes it.
+void follow_free() {
+    for (const int parts : {1, 3}) {
+        Place place;
+        Walker walker(place, {0, 0, 0});
+        for (int i = 0; i < 60; ++i) {
+            const Vector struck = walker.step(i < 20 ? 200.0f : i < 40 ? 0.0f : -400.0f, parts);
+            if (i == 30) walker.at.z += 4;
+            if (i == 50) walker.at.z -= 9;
+            const State state = place.at(walker.body);
+            if (i != 30 && i != 50) CHECK_NEAR(state.position.z, walker.at.z, 0.1);
+            CHECK_NEAR(state.position.x, walker.at.x, 0.1);
+            CHECK(std::abs(struck.x) < 0.1f && std::abs(struck.z) < 0.1f);
+        }
+        CHECK(!place.world->struck(0) && place.world->release(walker.body) && !place.world->struck(walker.body));
+        place.run(1);
+        CHECK(place.at(walker.body).position.z < -100);
+    }
+}
+
+// The masses decide how fast something gets, the strength what is too heavy.
+void follow_push() {
+    const auto pushed = [](float mass, float side, float force) {
+        Place place;
+        place.floor();
+        Walker walker(place, {0, 0, 0});
+        walker.force = force;
+        BodySettings settings = body(cube(20), {60, side, 20});
+        settings.mass = mass;
+        const Id crate = place.world->add(settings);
+        place.run(1);
+        for (int i = 0; i < 66; ++i) walker.step(200);
+        const State state = place.at(crate);
+        std::printf("  %4.0f kg, %2.0f beside: %6.1f units, %5.1f units/s, turned %.2f, walker %.1f behind\n", mass, side, state.position.x - 60, state.velocity.x, std::abs(state.rotation.z), state.position.x - 36 - walker.at.x);
+        return state;
+    };
+    const float light = pushed(10, 0, 40000).position.x, middle = pushed(50, 0, 40000).position.x, heavy = pushed(500, 0, 40000).position.x;
+    CHECK(light > middle + 1);
+    CHECK(middle > 60 + 60);
+    // the run into it moves it a bit, then the legs are too weak
+    CHECK(heavy < 60 + 3);
+    CHECK(pushed(500, 0, 2000000).position.x > 60 + 60);
+    // not at its middle
+    CHECK(std::abs(pushed(50, 24, 40000).rotation.z) > 0.03f);
+    CHECK(std::abs(pushed(50, 0, 40000).rotation.z) < 0.02f);
+}
+
+// It holds what falls on its head, and feels what is thrown at it.
+void follow_struck() {
+    Place place;
+    Walker walker(place, {0, 0, 0});
+    BodySettings settings = body(cube(16), {0, 0, 100});
+    settings.mass = 300;
+    const Id crate = place.world->add(settings);
+    for (int i = 0; i < 100; ++i) walker.step(0);
+    CHECK_NEAR(place.at(crate).position.z, 72.5 + 16, 0.5);
+    CHECK_NEAR(place.at(walker.body).position.z, 0, 1);
+    place.world->remove(crate);
+
+    settings.position = {-60, 0, 45};
+    settings.mass = 40;
+    settings.velocity = {400, 0, 0};
+    const Id thrown = place.world->add(settings);
+    float most = 0;
+    for (int i = 0; i < 20; ++i) most = std::max(most, walker.step(0).x);
+    // without any bounce it is 400 * 40 / 120
+    CHECK(most > 130 && most < 270);
+    CHECK(place.at(thrown).velocity.x < 140);
+    // back at the walker, who did not move
+    for (int i = 0; i < 60; ++i) walker.step(0);
+    CHECK_NEAR(place.at(walker.body).position.x, 0, 0.5);
+}
+
+// A walker who flies away with a hit and brakes on the ground keeps their body, so nothing gets through them.
+void follow_taken() {
+    for (const float speed : {300.0f, 800.0f, 1500.0f}) {
+        Place place;
+        Walker walker(place, {0, 0, 0});
+        walker.step(0);
+        BodySettings settings = body(cube(16), {-60 - speed / 10, 0, 45});
+        settings.mass = 50;
+        settings.velocity = {speed, 0, 0};
+        const Id crate = place.world->add(settings);
+        CHECK(place.world->set_gravity(crate, Vector{0, 0, 0}));
+        float velocity = 0, taken = 0;
+        for (int i = 0; i < 100; ++i) {
+            velocity *= 0.88f;
+            walker.at.x += velocity * kTick;
+            place.world->follow(walker.body, {walker.at, std::nullopt, walker.force, {taken, 0, 0}});
+            place.world->step(kTick, 1);
+            const float own = place.at(walker.body).position.x, struck = place.world->struck(walker.body)->x;
+            CHECK_NEAR(own, walker.at.x, 12);
+            CHECK(place.at(crate).position.x < own - 30);
+            taken = struck > 20 || own - walker.at.x > 1 ? struck : 0;
+            velocity += taken;
+        }
+        CHECK(walker.at.x > speed / 50 && walker.at.x < speed / 4);
+    }
+}
+
 // Parked bodies are walls and wake nobody, also when they are let go.
 void parked() {
     Place place;
@@ -994,7 +1122,7 @@ void memory() {
 }
 
 const std::pair<const char *, void (*)()> kTests[] = {
-    {"shapes", shapes}, {"fall", fall}, {"tower", tower}, {"velocity", velocity}, {"gravity", gravity}, {"weak_gravity", weak_gravity}, {"lift", lift}, {"far_away", far_away}, {"ride", ride}, {"ride_drag", ride_drag}, {"ride_ends", ride_ends}, {"parked", parked}, {"pull", pull}, {"properties", properties},
+    {"shapes", shapes}, {"fall", fall}, {"tower", tower}, {"velocity", velocity}, {"gravity", gravity}, {"weak_gravity", weak_gravity}, {"lift", lift}, {"far_away", far_away}, {"ride", ride}, {"ride_drag", ride_drag}, {"ride_ends", ride_ends}, {"follow_free", follow_free}, {"follow_push", follow_push}, {"follow_struck", follow_struck}, {"follow_taken", follow_taken}, {"parked", parked}, {"pull", pull}, {"properties", properties},
     {"bounce", bounce}, {"fast", fast}, {"layers", layers}, {"rays", rays}, {"sweeps", sweeps}, {"limits", limits}, {"same", same},
 };
 

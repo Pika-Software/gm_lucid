@@ -7,7 +7,7 @@
 #include "dw_common.h"
 
 // secret ( 32 bytes ) -> public key ( 32 bytes )
-__attribute__(( export_name( "x25519_public" ) ))
+DW_EXPORT( "x25519_public" )
 int x25519_public( const uint8_t *input ) {
     uint8_t *out = dw_output( 32 );
     if ( out == 0 ) return -22;
@@ -19,7 +19,7 @@ int x25519_public( const uint8_t *input ) {
 }
 
 // secret ( 32 ) | public key ( 32 ) -> shared secret ( 32 ), status -1 when the result is all zero ( a point of a small order, RFC 7748 6.1 )
-__attribute__(( export_name( "x25519_shared" ) ))
+DW_EXPORT( "x25519_shared" )
 int x25519_shared( const uint8_t *input ) {
     uint8_t *out = dw_output( 32 );
     if ( out == 0 ) return -22;
@@ -34,7 +34,7 @@ int x25519_shared( const uint8_t *input ) {
 }
 
 // seed ( 32 bytes ) -> public key ( 32 bytes )
-__attribute__(( export_name( "ed25519_public" ) ))
+DW_EXPORT( "ed25519_public" )
 int ed25519_public( const uint8_t *input ) {
     uint8_t *out = dw_output( 32 );
     if ( out == 0 ) return -22;
@@ -46,7 +46,7 @@ int ed25519_public( const uint8_t *input ) {
 }
 
 // seed ( 32 ) | message ( message_len ) -> signature ( 64 bytes )
-__attribute__(( export_name( "ed25519_sign" ) ))
+DW_EXPORT( "ed25519_sign" )
 int ed25519_sign( const uint8_t *input, uint32_t message_len ) {
     uint8_t *out = dw_output( 64 );
     if ( out == 0 ) return -22;
@@ -106,7 +106,7 @@ static int bad_point( const uint8_t *point ) {
 }
 
 // public key ( 32 ) | signature ( 64 ) | message ( message_len ) -> status 0 for a valid signature, -1 for an invalid one
-__attribute__(( export_name( "ed25519_verify" ) ))
+DW_EXPORT( "ed25519_verify" )
 int ed25519_verify( const uint8_t *input, uint32_t message_len ) {
     if ( bad_point( input ) || bad_point( input + 32 ) ) return -1;
     return crypto_ed25519_check( input + 32, input, input + 96, message_len ) == 0 ? 0 : -1;

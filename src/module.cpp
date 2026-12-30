@@ -33,7 +33,7 @@ constexpr int kVersion = 2;
 #if defined(LUCID_CLIENT)
 // Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
 // the player does not. Only the launch option takes the limits away, nothing that Lua can do.
-constexpr Limits kClientLimits{512u * 1024 * 1024, 1024u * 1024 * 1024, 64u * 1024 * 1024, true};
+constexpr Limits kClientLimits{512u * 1024 * 1024, 1024u * 1024 * 1024, 64u * 1024 * 1024, 512u * 1024 * 1024, 120000, true};
 #endif
 
 // What the functions of one Lua state share.
@@ -102,6 +102,12 @@ int poll(lua_State *L) {
         return 6;
     case Event::Type::Result:
         begin("result");
+        if (event->status) {
+            if (*event->status == crypto::kOk) push(L, event->data);
+            else lua_pushnil(L);
+            lua_pushnumber(L, *event->status);
+            return 4;
+        }
         if (event->failed) lua_pushnil(L);
         push(L, event->data);
         if (event->failed) return 4;
@@ -186,6 +192,32 @@ int compress_run(lua_State *L) {
     const codec::Job job = check_job(L, runtime.limits());
     return push_job(L, runtime.run(job, job.data, job.extra));
 }
+
+// operation, input, numbers...
+crypto::Job check_crypto(lua_State *L) {
+    crypto::Job job;
+    job.operation = crypto::find_operation(check_string(L, 1, "operation"));
+    if (job.operation == nullptr) throw Fault("unknown operation");
+    job.input = check_string(L, 2, "input");
+    if (lua_gettop(L) != static_cast<int>(job.operation->count) + 2) throw Fault("wrong number of arguments for this operation");
+    for (std::size_t i = 0; i < job.operation->count; ++i) {
+        job.values[i] = static_cast<std::uint32_t>(check_integer(L, static_cast<int>(i) + 3, "number", 0, 4294967295.0));
+    }
+    return job;
+}
+
+// Output or nil, status.
+int crypto_process(lua_State *L) {
+    const crypto::Job job = check_crypto(L);
+    if (job.operation->slow) throw Fault("this operation would stop the game, use `run`");
+    const crypto::Result result = crypto::process(job);
+    if (result.status == crypto::kOk) push(L, result.output);
+    else lua_pushnil(L);
+    lua_pushnumber(L, result.status);
+    return 2;
+}
+
+int crypto_run(lua_State *L) { return push_job(L, self<State>(L).runtime.run_crypto(check_crypto(L))); }
 
 // request
 int shader_compile(lua_State *L) {
@@ -629,7 +661,7 @@ int registry(lua_State *L) {
 }
 
 void push_library(lua_State *L, State *state) {
-    lua_createtable(L, 0, 11);
+    lua_createtable(L, 0, 12);
     lua_pushnumber(L, kVersion);
     lua_setfield(L, -2, "version");
     set_function<poll>(L, "poll", state);
@@ -643,6 +675,11 @@ void push_library(lua_State *L, State *state) {
     set_function<compress_process>(L, "process", state);
     set_function<compress_run>(L, "run", state);
     lua_setfield(L, -2, "compress");
+
+    lua_createtable(L, 0, 2);
+    set_function<crypto_process>(L, "process", state);
+    set_function<crypto_run>(L, "run", state);
+    lua_setfield(L, -2, "crypto");
 
     // only if its library is there
     if (shader::available()) {

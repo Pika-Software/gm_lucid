@@ -506,6 +506,31 @@ Id Runtime::run(codec::Job job, std::string_view data, std::string_view extra) {
     });
 }
 
+Id Runtime::run_crypto(const crypto::Job &job) {
+    // what the job will need counts as well: many small requests could take all memory
+    const double needs = job.operation->memory(job.values);
+    const std::size_t size = job.input.size() + (needs <= static_cast<double>(limits_.crypto_memory) ? static_cast<std::size_t>(needs) : 0);
+    if (!fits(size)) return 0;
+    struct Input {
+        crypto::Job job;
+        std::string data;
+        Input(const crypto::Job &from) : job(from), data(from.input) {}
+        ~Input() { crypto::wipe(data.data(), data.size()); }
+        Input(const Input &) = delete;
+        Input &operator=(const Input &) = delete;
+    };
+    auto input = std::make_shared<Input>(job);
+    input->job.input = input->data;
+    input->job.memory = limits_.crypto_memory;
+    input->job.time_ms = limits_.crypto_time_ms;
+    return start(size, [input = std::move(input)](Event &event, const Workers::Stop &stop) {
+        input->job.stop = &stop;
+        crypto::Result result = crypto::process(input->job);
+        event.status = result.status;
+        event.data = std::move(result.output);
+    });
+}
+
 Id Runtime::run_shader(std::string_view request) {
     if (!fits(request.size())) return 0;
     return start(request.size(), [request = std::make_shared<std::string>(request)](Event &event, const Workers::Stop &stop) {

@@ -58,9 +58,14 @@ Memory starts at 1 MiB and grows on demand up to 2 GiB. All lengths are in bytes
 | `-1` | Authentication or verification failed: GCM tag mismatch, bad CBC padding, an invalid signature, an OAEP decoding error, an all-zero X25519 result, or an RSA operation BearSSL refused |
 | `-2` | Bad AES key length |
 | `-3` | Bad argument or length |
+| `-100` | Stopped, only the native code in lucid |
 | `-22` | Out of memory |
 
 `argon2` returns the reference implementation's `argon2_error_codes` instead (`0` = `ARGON2_OK`; see `argon2.h`).
+
+## Native code
+
+lucid compiles `src/` as well ( `DW_NATIVE` ), `src/core/crypto.cpp` takes the place of `src/dw_libc.c`. A job trusts its lengths: in WebAssembly wrong ones only reach the memory of the job, lucid compares them with the input first. A new export needs an entry in the table there. `tests/crypto.sh` runs the tests of this folder with the native code.
 
 ## Security notes
 

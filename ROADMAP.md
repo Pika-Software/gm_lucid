@@ -7,6 +7,7 @@
 - WebSockets
 - HTTP and WebSocket server ( server and menu )
 - Compression and checksums
+- Crypto: Argon2, scrypt, AES, X25519, Ed25519, RSA. Dreamwork uses it once its crypto files are committed and `modules/worklet/crypto.lua` is loaded.
 - Shader compiler
 - Files and the watcher
 - Registry and hardware info
@@ -14,15 +15,14 @@
 
 ## Next, in this order
 
-1. Crypto: Argon2, scrypt, AES, X25519, Ed25519, RSA. The Dreamwork side needs its crypto files to be committed first.
-2. VTF and image conversion
-3. Steam Audio
-4. UDP and Unix sockets, DNS API
-5. Physics ( Jolt )
-6. WebRTC data channels
-7. Batch math, only where the data stays in C++: there is no gain for Lua tables
-8. Workshop and bytecode
-9. macOS
+1. VTF and image conversion
+2. Steam Audio
+3. UDP and Unix sockets, DNS API
+4. Physics ( Jolt )
+5. WebRTC data channels
+6. Batch math, only where the data stays in C++: there is no gain for Lua tables
+7. Workshop and bytecode
+8. macOS
 
 ## Before the first release
 

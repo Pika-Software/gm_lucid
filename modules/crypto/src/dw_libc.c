@@ -21,6 +21,8 @@ void *malloc( size_t size ) {
     heap_top = end;
     return (void *)start;
 }
+void *dw_alloc( size_t size ) { return malloc( size ); }
+int dw_stopped( void ) { return 0; } // the worklet closes the whole instance
 void free( void *ptr ) { (void)ptr; } // the arena is reset by `prepare`
 
 void *memcpy( void *dest, const void *src, size_t n ) { return __builtin_memcpy( dest, src, n ); }

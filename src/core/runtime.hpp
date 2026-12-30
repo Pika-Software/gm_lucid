@@ -1,6 +1,7 @@
 #pragma once
 
 #include "codec.hpp"
+#include "crypto.hpp"
 #include "files.hpp"
 #include "shader.hpp"
 #include "threads.hpp"
@@ -80,6 +81,7 @@ struct Event {
     bool failed = false;         // Result
     std::size_t consumed = 0;    // Result of codec
     std::optional<std::string> messages{};  // Result of a shader that compiled
+    std::optional<int> status{};  // Result of crypto, `data` is empty if it is not 0
     std::size_t held = 0;        // Result of a job: its share of Limits::memory
     bool binary = false;         // Message
     std::shared_ptr<Incoming> request{};  // Request
@@ -137,6 +139,8 @@ struct Limits {
     std::size_t output = static_cast<std::size_t>(-1);  // the most that one job may decode, whatever Lua asks for
     std::size_t memory = static_cast<std::size_t>(-1);  // jobs that wait and results that nobody polled yet
     std::uint32_t dictionary = static_cast<std::uint32_t>(-1);  // of the LZMA encoder, it takes 11 times as much memory
+    std::uint64_t crypto_memory = std::uint64_t{2} << 30;  // the most that Argon2 or scrypt may take
+    std::uint64_t crypto_time_ms = 0;                      // and for how long, 0 is no limit
     bool network = false;  // makes every request HttpRequest::restricted
 };
 
@@ -192,6 +196,8 @@ public:
     // Runs the job on another thread, answered by one Result event. The views of `job` are not used, but the strings.
     // Throws std::system_error if there is no thread. 0 if Limits::memory is used up: poll, then try again.
     Id run(codec::Job job, std::string_view data, std::string_view extra);
+    // Of crypto::Job only the operation, the input and the values are used.
+    Id run_crypto(const crypto::Job &job);
     Id run_shader(std::string_view request);
 
     // Nothing if the module is not in a game.

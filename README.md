@@ -21,6 +21,7 @@ Any server a player joins can run Lua on their client, so the client is a build 
 - A connection stops reading at 4 MiB of data that Lua did not take yet.
 
 - Compression is zlib-ng ( DEFLATE ), lz4, liblzma and an own LZW, one-shot: `lucid.compress.process` right now or `lucid.compress.run` on up to 4 threads. Decoded output is limited, sizes in headers are never trusted for memory.
+- Crypto: `lucid.crypto.process` right now or `lucid.crypto.run` on the same threads: Argon2, scrypt, AES-GCM and AES-CBC, X25519, Ed25519 and RSA. It is the C code of `modules/crypto` with the same input, output and status codes, plus AES-NI, PCLMULQDQ, AVX2 and 64-bit RSA where the processor has them. The sandbox of WebAssembly is missing here, so every length is checked against the input before a job starts. Copies of the input and the memory of a job are wiped. Argon2 and scrypt end early when the Lua state ends, the search for an RSA key can't: it takes up to a few seconds with 4096 bits.
 - Checksums: Adler-32, Fletcher, any CRC of 8, 16 or 32 bits and XXH3.
 
 - Shaders: `lucid.shader.compile` turns HLSL into Direct3D 9 bytecode with vkd3d-shader, on the same threads as compression. The compiler is a library of its own because it is LGPL. It runs in a sandbox: its machine code is made of the WebAssembly module, so a broken shader can only damage the memory of its own job, see `modules/shadercompiler/README.md`. A job ends after 10 s or with 1 GiB of memory.
@@ -40,7 +41,7 @@ Any server a player joins can run Lua on their client, so the client is a build 
 - `lucid.fs.watch` reports changes in folders within about 10 ms, without what is in their folders. It ends when a folder is removed or replaced.
 - Requests with own DNS servers or `public_only` share neither connections nor DNS answers with others.
 
-Dreamwork wraps this in `dreamwork.engine.lucid`, `dreamwork.engine.tcp`, `std.http.client`, `std.http.Server`, `std.WebSocket`, `dreamwork.vfs`, `std.compress` and `std.checksum`, use those instead of the global `lucid`.
+Dreamwork wraps this in `dreamwork.engine.lucid`, `dreamwork.engine.tcp`, `std.http.client`, `std.http.Server`, `std.WebSocket`, `dreamwork.vfs`, `std.compress`, `std.checksum` and `std.crypto`, use those instead of the global `lucid`.
 
 ## WebAssembly modules
 
@@ -66,7 +67,7 @@ cmake --build --preset linux64
 ctest --test-dir build/linux64
 ```
 
-The tests `websocket_python` and `server_python` need the Python package `websockets`, else that part is skipped.
+The tests `websocket_python` and `server_python` need the Python package `websockets`, else that part is skipped. `crypto_vectors` runs the tests of `modules/crypto` with the native code: it needs Node.js and what `scripts/modules.sh crypto` downloads.
 
 `lucid_shader` is only built after `scripts/modules.sh shadercompiler`, which makes the C code for it. It needs GCC or clang. For Windows it is built with MinGW, also next to a module from MSVC.
 
@@ -80,6 +81,7 @@ Every server that a player joins can run Lua, so the client is a build of its ow
 
 - one job decodes at most 512 MiB, whatever `limit` asks for
 - jobs that wait and results that nobody polled take at most 1 GiB, then `run` and `compile` return nothing until some are polled
+- Argon2 and scrypt take at most 512 MiB and 120 s for a job, elsewhere 2 GiB
 - the LZMA encoder uses dictionaries up to 64 MiB
 - HTTP and WebSockets reach public addresses. On the computer of the player and in the home network only the ports 27005, 27015 - 27030 ( games made with Source ) and 27080 - 27099 ( for local servers of developers ) are open. This is checked for the real address of every connection, so after DNS and redirects, and public addresses that belong to the computer or its IPv6 network count as local
 - DNS is the one of the system, `dns`, `proxy` and `connect` are refused
@@ -89,7 +91,7 @@ The launch option `-lucid_dev` takes these limits away, for developers. It is re
 
 The module for servers and the menu refuses to start in a client. `lucid.registry()` returns the registry of Lua, in every realm. `lucid.hardware()` tells the models of processor and graphics cards, the instructions, threads and the size of the memory, nothing that identifies a computer.
 
-All builds have stack protection, read-only tables of functions ( RELRO ) or Control Flow Guard. The decoders are fuzzed: `cmake --preset fuzz && cmake --build --preset fuzz && build/fuzz/codec_fuzz -max_total_time=60 -max_len=4096`.
+All builds have stack protection, read-only tables of functions ( RELRO ) or Control Flow Guard. The decoders and the crypto jobs are fuzzed: `cmake --preset fuzz && cmake --build --preset fuzz && build/fuzz/codec_fuzz -max_total_time=60 -max_len=4096`, the same with `crypto_fuzz`.
 
 ## Known limits
 
@@ -102,6 +104,6 @@ All builds have stack protection, read-only tables of functions ( RELRO ) or Con
 
 ## License
 
-MIT, see `LICENSE`. Contains [libuv](https://github.com/libuv/libuv) (MIT), [curl](https://github.com/curl/curl) (curl license), [nghttp2](https://github.com/nghttp2/nghttp2) (MIT), [llhttp](https://github.com/nodejs/llhttp) (MIT), [c-ares](https://github.com/c-ares/c-ares) (MIT), [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) (Apache-2.0, not on Windows), [zlib-ng](https://github.com/zlib-ng/zlib-ng) (zlib license), [lz4](https://github.com/lz4/lz4) (BSD-2-Clause), [liblzma](https://github.com/tukaani-project/xz) (0BSD) and [xxHash](https://github.com/Cyan4973/xxHash) (BSD-2-Clause).
+MIT, see `LICENSE`. Contains [libuv](https://github.com/libuv/libuv) (MIT), [curl](https://github.com/curl/curl) (curl license), [nghttp2](https://github.com/nghttp2/nghttp2) (MIT), [llhttp](https://github.com/nodejs/llhttp) (MIT), [c-ares](https://github.com/c-ares/c-ares) (MIT), [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) (Apache-2.0, not on Windows), [zlib-ng](https://github.com/zlib-ng/zlib-ng) (zlib license), [lz4](https://github.com/lz4/lz4) (BSD-2-Clause), [liblzma](https://github.com/tukaani-project/xz) (0BSD), [xxHash](https://github.com/Cyan4973/xxHash) (BSD-2-Clause), [phc-winner-argon2](https://github.com/P-H-C/phc-winner-argon2) (CC0), [BearSSL](https://www.bearssl.org/) (MIT) and [Monocypher](https://monocypher.org/) (BSD-2-Clause).
 
 `modules/shadercompiler` and `lucid_shader_<platform>.dll` are LGPL-2.1-or-later, like [vkd3d](https://gitlab.winehq.org/wine/vkd3d) that they contain. The library also has the runtime headers of [wabt](https://github.com/WebAssembly/wabt) (Apache-2.0). Every other module has its license in its folder.

@@ -1,4 +1,4 @@
-// AES-GCM and AES-CBC ( PKCS#7 ) for the Dreamwork `crypto` worklet, from BearSSL: the constant-time 64-bit AES and GHASH.
+// AES-GCM and AES-CBC ( PKCS#7 ) for the Dreamwork `crypto` worklet, from BearSSL, in constant time.
 // Every job reads its input from the buffer `prepare` returned and leaves the result in the output buffer, the status is 0 on success.
 #include <stddef.h>
 #include <stdint.h>
@@ -15,10 +15,35 @@ static void wipe( void *pointer, size_t size ) {
     for ( size_t i = 0; i < size; i++ ) bytes[ i ] = 0;
 }
 
+// The instructions of the processor where it has them, else constant time code. WebAssembly has none.
+#ifdef DW_NATIVE
+static const br_block_ctr_class *ctr_class( void ) {
+    const br_block_ctr_class *fast = br_aes_x86ni_ctr_get_vtable();
+    return fast != 0 ? fast : &br_aes_ct64_ctr_vtable;
+}
+static const br_block_cbcenc_class *cbcenc_class( void ) {
+    const br_block_cbcenc_class *fast = br_aes_x86ni_cbcenc_get_vtable();
+    return fast != 0 ? fast : &br_aes_ct64_cbcenc_vtable;
+}
+static const br_block_cbcdec_class *cbcdec_class( void ) {
+    const br_block_cbcdec_class *fast = br_aes_x86ni_cbcdec_get_vtable();
+    return fast != 0 ? fast : &br_aes_ct64_cbcdec_vtable;
+}
+static br_ghash ghash( void ) {
+    br_ghash fast = br_ghash_pclmul_get();
+    return fast != 0 ? fast : br_ghash_ctmul64;
+}
+#else
+static const br_block_ctr_class *ctr_class( void ) { return &br_aes_ct64_ctr_vtable; }
+static const br_block_cbcenc_class *cbcenc_class( void ) { return &br_aes_ct64_cbcenc_vtable; }
+static const br_block_cbcdec_class *cbcdec_class( void ) { return &br_aes_ct64_cbcdec_vtable; }
+static br_ghash ghash( void ) { return br_ghash_ctmul64; }
+#endif
+
 static int valid_key_length( uint32_t key_len ) { return key_len == 16 || key_len == 24 || key_len == 32; }
 
 // key ( key_len ) | iv ( iv_len ) | aad ( aad_len ) | plaintext ( data_len ) -> ciphertext ( data_len ) | tag ( 16 )
-__attribute__(( export_name( "aes_gcm_encrypt" ) ))
+DW_EXPORT( "aes_gcm_encrypt" )
 int aes_gcm_encrypt( const uint8_t *input, uint32_t key_len, uint32_t iv_len, uint32_t aad_len, uint32_t data_len ) {
     if ( !valid_key_length( key_len ) ) return DW_BAD_KEY;
     if ( iv_len == 0 ) return DW_BAD_INPUT;
@@ -29,10 +54,10 @@ int aes_gcm_encrypt( const uint8_t *input, uint32_t key_len, uint32_t iv_len, ui
     if ( out == 0 ) return DW_OUT_OF_MEMORY;
     for ( uint32_t i = 0; i < data_len; i++ ) out[ i ] = data[ i ];
 
-    br_aes_ct64_ctr_keys ctr;
+    br_aes_gen_ctr_keys ctr;
     br_gcm_context gcm;
-    br_aes_ct64_ctr_init( &ctr, key, key_len );
-    br_gcm_init( &gcm, &ctr.vtable, br_ghash_ctmul64 );
+    ctr_class()->init( &ctr.vtable, key, key_len );
+    br_gcm_init( &gcm, &ctr.vtable, ghash() );
     br_gcm_reset( &gcm, iv, iv_len );
     br_gcm_aad_inject( &gcm, aad, aad_len );
     br_gcm_flip( &gcm );
@@ -44,7 +69,7 @@ int aes_gcm_encrypt( const uint8_t *input, uint32_t key_len, uint32_t iv_len, ui
 }
 
 // key ( key_len ) | iv ( iv_len ) | aad ( aad_len ) | ciphertext ( data_len ) | tag ( 16 ) -> plaintext ( data_len ), status -1 when the tag does not match
-__attribute__(( export_name( "aes_gcm_decrypt" ) ))
+DW_EXPORT( "aes_gcm_decrypt" )
 int aes_gcm_decrypt( const uint8_t *input, uint32_t key_len, uint32_t iv_len, uint32_t aad_len, uint32_t data_len ) {
     if ( !valid_key_length( key_len ) ) return DW_BAD_KEY;
     if ( iv_len == 0 ) return DW_BAD_INPUT;
@@ -54,10 +79,10 @@ int aes_gcm_decrypt( const uint8_t *input, uint32_t key_len, uint32_t iv_len, ui
     if ( out == 0 ) return DW_OUT_OF_MEMORY;
     for ( uint32_t i = 0; i < data_len; i++ ) out[ i ] = data[ i ];
 
-    br_aes_ct64_ctr_keys ctr;
+    br_aes_gen_ctr_keys ctr;
     br_gcm_context gcm;
-    br_aes_ct64_ctr_init( &ctr, key, key_len );
-    br_gcm_init( &gcm, &ctr.vtable, br_ghash_ctmul64 );
+    ctr_class()->init( &ctr.vtable, key, key_len );
+    br_gcm_init( &gcm, &ctr.vtable, ghash() );
     br_gcm_reset( &gcm, iv, iv_len );
     br_gcm_aad_inject( &gcm, aad, aad_len );
     br_gcm_flip( &gcm );
@@ -75,7 +100,7 @@ int aes_gcm_decrypt( const uint8_t *input, uint32_t key_len, uint32_t iv_len, ui
 }
 
 // key ( key_len ) | iv ( 16 ) | plaintext ( data_len ) -> ciphertext, PKCS#7 padded ( 16 * ( data_len / 16 + 1 ) bytes )
-__attribute__(( export_name( "aes_cbc_encrypt" ) ))
+DW_EXPORT( "aes_cbc_encrypt" )
 int aes_cbc_encrypt( const uint8_t *input, uint32_t key_len, uint32_t data_len ) {
     if ( !valid_key_length( key_len ) ) return DW_BAD_KEY;
     if ( data_len > 0xffffffffu - 32 ) return DW_BAD_INPUT;
@@ -90,15 +115,15 @@ int aes_cbc_encrypt( const uint8_t *input, uint32_t key_len, uint32_t data_len )
     for ( uint32_t i = 0; i < data_len; i++ ) out[ i ] = data[ i ];
     for ( uint32_t i = data_len; i < padded; i++ ) out[ i ] = (uint8_t)( padded - data_len );
 
-    br_aes_ct64_cbcenc_keys cbc;
-    br_aes_ct64_cbcenc_init( &cbc, key, key_len );
-    br_aes_ct64_cbcenc_run( &cbc, iv, out, padded );
+    br_aes_gen_cbcenc_keys cbc;
+    cbcenc_class()->init( &cbc.vtable, key, key_len );
+    cbc.vtable->run( &cbc.vtable, iv, out, padded );
     wipe( &cbc, sizeof cbc );
     return 0;
 }
 
 // key ( key_len ) | iv ( 16 ) | ciphertext ( data_len, a multiple of 16 ) -> plaintext without the padding, status -1 for a bad padding
-__attribute__(( export_name( "aes_cbc_decrypt" ) ))
+DW_EXPORT( "aes_cbc_decrypt" )
 int aes_cbc_decrypt( const uint8_t *input, uint32_t key_len, uint32_t data_len ) {
     if ( !valid_key_length( key_len ) ) return DW_BAD_KEY;
     if ( data_len == 0 || data_len % 16 != 0 ) return DW_BAD_INPUT;
@@ -111,9 +136,9 @@ int aes_cbc_decrypt( const uint8_t *input, uint32_t key_len, uint32_t data_len )
     if ( out == 0 ) return DW_OUT_OF_MEMORY;
     for ( uint32_t i = 0; i < data_len; i++ ) out[ i ] = data[ i ];
 
-    br_aes_ct64_cbcdec_keys cbc;
-    br_aes_ct64_cbcdec_init( &cbc, key, key_len );
-    br_aes_ct64_cbcdec_run( &cbc, iv, out, data_len );
+    br_aes_gen_cbcdec_keys cbc;
+    cbcdec_class()->init( &cbc.vtable, key, key_len );
+    cbc.vtable->run( &cbc.vtable, iv, out, data_len );
     wipe( &cbc, sizeof cbc );
 
     // constant time check of the padding: 1 <= pad <= 16 and the last pad bytes are all equal to pad

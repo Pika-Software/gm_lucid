@@ -3,10 +3,6 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     # The patched wamrc for the .aot files. They depend on the exact WAMR of gm_wasm, so it keeps its own nixpkgs.
     gm_wasm.url = "github:unknown-gd/gm_wasm";
     # Steam Audio and its pinned dependencies need a CMake before 4.
@@ -18,16 +14,10 @@
   };
 
   outputs =
-    { nixpkgs, rust-overlay, gm_wasm, nixpkgs-cmake3, steam-audio, ... }:
+    { nixpkgs, gm_wasm, nixpkgs-cmake3, steam-audio, ... }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
-      # One toolchain for all Rust modules. -Z build-std needs nightly: the ready standard library has features that the
-      # Chromium 86 of the game does not know.
-      rust = (pkgs.extend rust-overlay.overlays.default).rust-bin.nightly."2025-07-01".minimal.override {
-        extensions = [ "rust-src" "rustfmt" "clippy" ];
-        targets = [ "wasm32-unknown-unknown" "wasm32v1-none" ];
-      };
     in
     {
       devShells.${system} = {
@@ -48,7 +38,6 @@
         # modules/{compress,crypto,procedural,shadercompiler,vtf}
         wasm = pkgs.mkShell {
           packages = with pkgs; [
-            rust
             # unwrapped: the wrapper adds flags of the host that break --target=wasm32
             llvmPackages.clang-unwrapped
             llvmPackages.lld

@@ -74,6 +74,7 @@ include(cmake/crypto.cmake)
 include(cmake/image.cmake)
 include(cmake/audio.cmake)
 include(cmake/physics.cmake)
+include(cmake/noise.cmake)
 
 # what every build has: compression and checksums reach nothing outside of the process
 add_library(lucid_codec STATIC src/core/codec.cpp src/core/lzw.cpp src/core/checksum.cpp)
@@ -93,9 +94,14 @@ target_compile_options(lucid_physics PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/GR-,-
 add_library(lucid_light STATIC src/core/rays.cpp src/core/light.cpp)
 target_link_libraries(lucid_light PRIVATE lucid_options)
 
+add_library(lucid_noise STATIC src/core/noise.cpp)
+target_include_directories(lucid_noise SYSTEM PRIVATE ${LUCID_NOISE_INCLUDE})
+target_compile_options(lucid_noise PRIVATE ${LUCID_NOISE_OPTIONS})
+target_link_libraries(lucid_noise PRIVATE lucid_options)
+
 add_library(lucid_core STATIC src/core/runtime.cpp src/core/runtime_audio.cpp src/core/runtime_light.cpp src/core/runtime_net.cpp src/core/runtime_physics.cpp src/core/dns.cpp src/core/udp.cpp src/core/system.cpp src/core/shader.cpp src/core/module_folder.cpp src/core/http.cpp
     src/core/websocket.cpp src/core/net.cpp src/core/server.cpp src/core/files.cpp src/core/watch.cpp src/core/text.cpp)
-target_link_libraries(lucid_core PUBLIC uv_a lucid_codec lucid_crypto lucid_image lucid_audio lucid_light lucid_physics PRIVATE libcurl_static c-ares lucid_llhttp ZLIB::ZLIB lucid_options ${CMAKE_DL_LIBS})
+target_link_libraries(lucid_core PUBLIC uv_a lucid_codec lucid_crypto lucid_image lucid_audio lucid_light lucid_noise lucid_physics PRIVATE libcurl_static c-ares lucid_llhttp ZLIB::ZLIB lucid_options ${CMAKE_DL_LIBS})
 target_include_directories(lucid_core PRIVATE modules/shadercompiler/native)
 # made of the WebAssembly module, which needs another toolchain
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/modules/shadercompiler/dist/c/hlslc.h AND NOT MSVC)
@@ -123,7 +129,7 @@ lucid_module(lucid_server gmsv_lucid)
 lucid_module(lucid_client gmcl_lucid LUCID_CLIENT)
 
 if(LUCID_FUZZ)
-    foreach(part codec crypto image audio light physics)
+    foreach(part codec crypto image audio light noise physics)
         add_executable(${part}_fuzz tests/${part}_fuzz.cpp)
         target_link_libraries(${part}_fuzz PRIVATE lucid_${part} lucid_options)
         target_link_options(${part}_fuzz PRIVATE -fsanitize=fuzzer)
@@ -139,7 +145,7 @@ if(LUCID_TESTS)
         add_executable(physics_bench tests/physics_bench.cpp)
         target_link_libraries(physics_bench PRIVATE Jolt)
     endif()
-    set(tests core net codec crypto image audio light physics http websocket server files)
+    set(tests core net codec crypto image audio light noise physics http websocket server files)
     if(TARGET lucid_shader)
         list(APPEND tests shader)
     endif()

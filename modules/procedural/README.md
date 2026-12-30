@@ -1,22 +1,17 @@
 # procedural
 
-A standalone WebAssembly worklet for Dreamwork's seeded noise grids and 2D scatter batches. Each pooled instance owns its output buffer and caches the last permutation. The Rust module targets WebAssembly MVP with no runtime imports, SIMD, filesystem or JavaScript dependencies.
+Seeded noise grids and 2D points for Dreamwork as WebAssembly. Chromium 86 feature set, no imports.
+
+The code is `src/core/noise.cpp` of lucid, the native module runs the same. It was Rust before: `tests/noise_test.cpp` has a hash of numbers from that version,
+and `cmake/noise.cmake` changes FastNoise Lite at the places where the Rust port rounded differently. Worlds are made of these numbers, so not one bit may change.
 
 ## Build and test
 
-In the root of this repository:
-
-```sh
-scripts/modules.sh procedural   # dist/procedural.wasm
-```
-
-`nix develop .#wasm` is a shell with the toolchain, there `scripts/build.sh` and `node test/smoke.mjs` work on their own. Without Nix use rustup with the target `wasm32v1-none` and Node.js.
-
-The build script copies Cargo's release artifact to `dist/procedural.wasm`.
+`scripts/modules.sh procedural` in the root of this repository makes `dist/procedural.wasm` and `dist/procedural.aot`. In `nix develop .#wasm`, `npm test` works here too.
 
 ## FastNoise Lite
 
-Use the Rust [FastNoise Lite crate](https://docs.rs/fastnoise-lite/1.1.1/fastnoise_lite/) through the same pooled worklet. Each instance takes a signed 32-bit seed. Available algorithms are `openSimplex2` (default), `openSimplex2S`, `cellular`, `perlin`, `valueCubic` and `value`.
+[FastNoise Lite 1.1.1](https://github.com/Auburn/FastNoiseLite) goes through the same worklet. Each instance takes a signed 32-bit seed. Available algorithms are `openSimplex2` (default), `openSimplex2S`, `cellular`, `perlin`, `valueCubic` and `value`.
 
 ```lua
 local std = dreamwork.std
@@ -34,11 +29,7 @@ std.futures.run( function()
 end )
 ```
 
-Multiple octaves enable fBm. The crate accepts double-precision coordinates and produces single-precision noise values, stored in the same double buffers as Dreamwork noise. Save the generator name with the world settings. FastNoise Lite uses different seeded fields and does not support `permutationSize`. Its methods raise an error if Wasm is unavailable or a job exceeds 1,048,576 samples, so a missing module cannot silently change terrain.
-
-## GitHub builds
-
-The CI workflow runs on pushes to main or master, pull requests and manual dispatch. It checks formatting, builds the Rust module with locked dependencies, tests the final binary and uploads it for 14 days. Successful push and manual runs publish `procedural.wasm` and `SHA256SUMS` under the seven-character commit SHA. Pull requests have read-only permissions and skip publishing.
+Multiple octaves enable fBm. It takes double-precision coordinates and produces single-precision noise values, stored in the same double buffers as Dreamwork noise. Save the generator name with the world settings. FastNoise Lite uses different seeded fields and does not support `permutationSize`. Its methods raise an error if Wasm is unavailable or a job exceeds 1,048,576 samples, so a missing module cannot silently change terrain.
 
 ## ABI
 

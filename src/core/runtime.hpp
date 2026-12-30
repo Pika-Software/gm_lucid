@@ -6,6 +6,7 @@
 #include "dns.hpp"
 #include "files.hpp"
 #include "image.hpp"
+#include "noise.hpp"
 #include "physics.hpp"
 #include "shader.hpp"
 #include "threads.hpp"
@@ -243,6 +244,9 @@ public:
     // `options` is the JSON of image::Job.
     Id run_image(std::string_view data, std::string_view options);
     Id run_shader(std::string_view request);
+    // The result has the numbers as doubles.
+    Id run_noise(const noise::Grid &grid);
+    Id run_noise(const noise::Points &points);
 
     // Nothing if the module is not in a game.
     bool has_files() const { return !root_.empty(); }

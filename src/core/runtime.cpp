@@ -635,6 +635,29 @@ Id Runtime::run_crypto(const crypto::Job &job) {
     });
 }
 
+namespace {
+
+template <typename Job>
+void run_numbers(Event &event, const Job &job, int (*body)(const Job &, double *)) {
+    static thread_local std::vector<double> numbers(noise::kMost);
+    const int count = body(job, numbers.data());
+    event.failed = count < 0;
+    if (event.failed) event.data = count == noise::kTooFar ? "too far" : "broken";
+    else event.data.assign(reinterpret_cast<const char *>(numbers.data()), static_cast<std::size_t>(count) * sizeof(double));
+}
+
+}  // namespace
+
+Id Runtime::run_noise(const noise::Grid &grid) {
+    if (!fits(0)) return 0;
+    return start(0, [grid](Event &event, const Workers::Stop &) { run_numbers(event, grid, noise::fill); });
+}
+
+Id Runtime::run_noise(const noise::Points &points) {
+    if (!fits(0)) return 0;
+    return start(0, [points](Event &event, const Workers::Stop &) { run_numbers(event, points, noise::scatter); });
+}
+
 Id Runtime::run_image(std::string_view data, std::string_view options) {
     if (!fits(data.size() + options.size())) return 0;
     struct Input {

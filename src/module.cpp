@@ -31,7 +31,7 @@ namespace {
 using namespace lua;
 
 // The protocol of the `lucid` table. Raise it when Dreamwork has to know about a change.
-constexpr int kVersion = 11;
+constexpr int kVersion = 12;
 
 #if defined(LUCID_CLIENT)
 // Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
@@ -284,6 +284,35 @@ int crypto_process(lua_State *L) {
 }
 
 int crypto_run(lua_State *L) { return push_job(L, self<State>(L).runtime.run_crypto(check_crypto(L))); }
+
+// Lua has signed and unsigned ones.
+std::uint32_t check_seed(lua_State *L) { return static_cast<std::uint32_t>(static_cast<std::int64_t>(check_integer(L, 1, "seed", -2147483648.0, 4294967295.0))); }
+
+// seed, algorithm, size, octaves, frequency, lacunarity, persistence, x, y, z, width, height, depth, flat
+int noise_fill(lua_State *L) {
+    noise::Grid grid;
+    grid.seed = check_seed(L);
+    grid.algorithm = static_cast<std::uint32_t>(check_integer(L, 2, "algorithm", 0, 255.0));
+    grid.size = static_cast<std::uint32_t>(check_integer(L, 3, "size", 0, 4294967295.0));
+    grid.octaves = static_cast<std::int32_t>(check_integer(L, 4, "octaves", 0, 2147483647));
+    double *const numbers[] = {&grid.frequency, &grid.lacunarity, &grid.persistence, &grid.x, &grid.y, &grid.z};
+    for (int i = 0; i < 6; ++i) *numbers[i] = check_number(L, i + 5, "number");
+    grid.width = static_cast<std::uint32_t>(check_integer(L, 11, "width", 0, 4294967295.0));
+    grid.height = static_cast<std::uint32_t>(check_integer(L, 12, "height", 0, 4294967295.0));
+    grid.depth = static_cast<std::uint32_t>(check_integer(L, 13, "depth", 0, 4294967295.0));
+    grid.is_flat = check_integer(L, 14, "flat", 0, 1) != 0;
+    return push_job(L, self<State>(L).runtime.run_noise(grid));
+}
+
+// seed, candidates, size, distance, left, bottom, right, top
+int noise_scatter(lua_State *L) {
+    noise::Points points;
+    points.seed = check_seed(L);
+    points.candidates = static_cast<std::int32_t>(check_integer(L, 2, "candidates", 0, 2147483647));
+    double *const numbers[] = {&points.size, &points.distance, &points.left, &points.bottom, &points.right, &points.top};
+    for (int i = 0; i < 6; ++i) *numbers[i] = check_number(L, i + 3, "number");
+    return push_job(L, self<State>(L).runtime.run_noise(points));
+}
 
 // data, options
 int image_convert(lua_State *L) {
@@ -1564,6 +1593,11 @@ void push_library(lua_State *L, State *state) {
     lua_createtable(L, 0, 1);
     set_function<image_convert>(L, "convert", state);
     lua_setfield(L, -2, "image");
+
+    lua_createtable(L, 0, 2);
+    set_function<noise_fill>(L, "fill", state);
+    set_function<noise_scatter>(L, "scatter", state);
+    lua_setfield(L, -2, "noise");
 
     lua_createtable(L, 0, 4);
     set_function<light_open>(L, "open", state);

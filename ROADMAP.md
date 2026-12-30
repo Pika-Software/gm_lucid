@@ -14,6 +14,7 @@
 - Files and the watcher
 - Registry and hardware info
 - Limits for clients
+- Noise and scattered points, the same bits as the WebAssembly module `procedural` ( C++ now, it was Rust )
 
 ## Next, in this order
 
@@ -45,10 +46,13 @@ A new light compiler for levels of Dreamwork that change: `src/core/light.cpp`, 
 - Every client bakes for itself, only around itself. 20000 pixels with 64 rays each are 0.5 s of one thread, or 1.3 s as WebAssembly. Sending the light would cost more, and the server has no use for it
 - One job should be about 100000 rays: 24 to 39 ms natively, 32 to 100 ms as WebAssembly without SIMD
 - `vrad` traces against whole opaque brushes, displacements and static props, not against faces. Spots have the cosine to their axis as another factor, the engine leaves that out for models. A ray that reaches the sky goes on in the 3D skybox
-- Styles have layers of their own in a map, and only style 0 has bounces. In `gm_construct` the sun has style 33, so its layer is the direct light alone: the middle of ours against it is 1.005. All light together: 98.8 % of the pixels of `gm_flatgrass` within 5 %, the middle of `gm_construct` is 1.03 without its static props
+- Styles have layers of their own in a map, and only style 0 has bounces. In `gm_construct` the sun has style 33, so its layer is the direct light alone: the middle of ours against it is 1.005. 98.8 % of the pixels of `gm_flatgrass` are within 5 %
+- `vrad` makes up for the hidden part of a tilted normal only for the light of the sky, not for bounces. Props that are not solid throw shadows too, only the flag 0x10 stops that. Pixels outside of the polygon of a face have any light in the file
 
 - [x] Rays, lamps, sun, sky, 3D skybox, bounces, limits, fuzzer
-- [ ] Used by Dreamwork
+- [x] The same question always has the same answer: patches of bounces come from the scene, not from the ray that met them first, and the light of every bounce is kept
+- [x] Dreamwork gives it levels: `std/gfx/level/bake.lua`. In `gm_construct` the middle is 1.004 for flat faces, 0.994 for bumps and 1.005 for terrain, 75 % of the pixels are within 10 %. The others are at soft borders of shadows and in places that are nearly black
+- [ ] Light after edits, step 8.4 of the plan. Only the difference between the light before and after an edit goes onto the light of the map, so nothing jumps where nothing changed
 - [ ] Smooth normals and the average over a pixel at the border of a shadow, `vrad` has both
 - [ ] Rays in packets with SIMD, only if it is too slow
 

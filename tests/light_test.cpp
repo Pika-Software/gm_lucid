@@ -228,6 +228,28 @@ void bounces() {
     NEAR(mean(8), average, average * 0.02);
 }
 
+// The light of a place never depends on what was asked before, and a floor with boxes on it is not dark next to them.
+void order() {
+    Shape room;
+    room.room({0, 0, 0}, {512, 512, 512}, 0.5f);
+    const Lamp lamp = point({200, 300, 400}, 65536);
+    std::vector<Vector> places;
+    for (int i = 0; i < 40; ++i) places.push_back({static_cast<float>(13 + i * 97 % 480), static_cast<float>(7 + i * 211 % 490), 0});
+    const auto start = [&](Baker &baker) {
+        baker.set_part(7, part(room));
+        baker.set_lamps(&lamp, 1);
+        baker.update();
+    };
+    Baker forward, backward;
+    start(forward);
+    start(backward);
+    std::vector<float> first, second(places.size());
+    for (const Vector &place : places) first.push_back(light_at(forward, place));
+    for (std::size_t i = places.size(); i-- > 0;) second[i] = light_at(backward, places[i]);
+    for (std::size_t i = 0; i < places.size(); ++i) CHECK(first[i] > 0 && first[i] == second[i]);
+    CHECK(forward.patches() == backward.patches());
+}
+
 void skybox() {
     Baker baker;
     Shape solids, sky;
@@ -466,7 +488,7 @@ void jobs() {
 
 int main(int argc, char **argv) {
     const std::pair<const char *, void (*)()> tests[] = {
-        {"lamps", lamps}, {"spots", spots}, {"sun", sun}, {"sky", sky}, {"bounces", bounces}, {"skybox", skybox}, {"random", random_triangles}, {"bytes", bytes}, {"threads", threads}, {"jobs", jobs},
+        {"lamps", lamps}, {"spots", spots}, {"sun", sun}, {"sky", sky}, {"bounces", bounces}, {"order", order}, {"skybox", skybox}, {"random", random_triangles}, {"bytes", bytes}, {"threads", threads}, {"jobs", jobs},
     };
     for (const auto &[label, test] : tests) {
         if (argc > 1 && std::strcmp(argv[1], label) != 0) continue;

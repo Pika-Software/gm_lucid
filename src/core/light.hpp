@@ -91,9 +91,12 @@ public:
 
 private:
     // A piece of a wall that reflects light. Pieces only take light from big ones, so a whole map needs few.
+    // Where it is depends only on the scene, not on who saw it first: the same question always has the same answer.
+    static constexpr std::size_t kMostSpots = 5;
     struct Patch {
-        Sample place;
-        Vector color, first, light;  // reflected part, light of lamps and the sky, light with bounces
+        Sample spots[kMostSpots];  // lamps are looked for from all of them, the rest is only seen from the first one
+        std::uint32_t spot_count = 0;
+        Vector color;  // the reflected part
         std::vector<std::uint32_t> seen;
         bool is_big = false;
     };
@@ -101,13 +104,15 @@ private:
     bool is_sky_free(const Vector &from, const Vector &direction) const;
     void add_lamps(const Vector *place, std::size_t normals, std::uint32_t style, Vector *light) const;
     struct View {
-        Vector position, normal, color;
+        Vector position, normal, color, middle;
+        std::uint32_t chunk = 0, triangle = 0;
         std::uint32_t kind = 0;
         bool is_big = false;
     };
     void add_sky(const Vector *place, std::size_t normals, bool is_patch, std::vector<View> &views, Vector *light) const;
-    void add_bounces(const Vector *place, std::size_t normals, const std::uint32_t *seen, Vector *light) const;
+    void add_bounces(const Vector *place, std::size_t normals, const std::uint32_t *seen, std::uint32_t bounce, Vector *light) const;
     std::uint32_t patch_of(const View &view);
+    bool find_spots(const float (&cell)[3], float size, std::uint32_t side, Patch &patch) const;
     void forget();
     void solve();
 
@@ -118,7 +123,9 @@ private:
     Options options_{0, 0};
     std::vector<Vector> directions_;
     std::vector<Patch> patches_;
-    std::unordered_map<std::uint64_t, std::uint32_t> places_;
+    std::vector<Vector> lights_;  // of every patch after 0, 1, 2 ... bounces. All are kept, patches that are found later need them too
+    std::unordered_map<std::uint64_t, std::uint32_t> places_;     // patches of cells, `kNone` if the cell has none
+    std::unordered_map<std::uint64_t, std::uint32_t> triangles_seen_;  // patches of triangles in such cells
     std::size_t solved_ = 0;
     std::unordered_map<std::uint32_t, std::size_t> sizes_;  // triangles of the parts
     std::size_t triangles_ = 0;

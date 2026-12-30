@@ -112,7 +112,9 @@ void Baker::update() {
 
 void Baker::forget() {
     patches_.clear();
+    lights_.clear();
     places_.clear();
+    triangles_seen_.clear();
     solved_ = 0;
 }
 
@@ -172,22 +174,99 @@ void Baker::add_lamps(const Vector *place, std::size_t normals, std::uint32_t st
     }
 }
 
+namespace {
+
+float axis_of(const Vector &vector, std::uint32_t axis) { return axis == 0 ? vector.x : axis == 1 ? vector.y : vector.z; }
+
+// 0 to 5 for +x, -x, +y, -y, +z and -z, the one that the normal is closest to
+std::uint32_t side_of(const Vector &normal) {
+    const float x = std::abs(normal.x), y = std::abs(normal.y), z = std::abs(normal.z);
+    const std::uint32_t axis = z >= x && z >= y ? 2 : y >= x ? 1 : 0;
+    return axis * 2 + (axis_of(normal, axis) < 0);
+}
+
+Vector to_vector(const float (&values)[3]) { return {values[0], values[1], values[2]}; }
+
+constexpr float kLift = 1;  // walls are often exactly between two cells, all of such a wall belongs to the cell in front of it
+
+}  // namespace
+
+// Looks straight onto the walls of a cell from its open side, always at the same places.
+bool Baker::find_spots(const float (&cell)[3], float size, std::uint32_t side, Patch &patch) const {
+    // not exactly in the middle, brushes often meet there
+    constexpr float kSpots[kMostSpots][2] = {{0.507f, 0.493f}, {0.257f, 0.243f}, {0.757f, 0.257f}, {0.243f, 0.757f}, {0.743f, 0.743f}};
+    const std::uint32_t axis = side / 2, right = (axis + 1) % 3, up = (axis + 2) % 3;
+    const float sign = side % 2 == 0 ? 1.0f : -1.0f;
+    float ways[3] = {};
+    ways[axis] = -sign;
+    const Vector way = to_vector(ways);
+    Vector color;
+    patch.spot_count = 0;
+    // small things and floors with a lot on them are looked for with more rays, the first one that meets something is enough
+    constexpr std::size_t kSteps = 8;
+    for (std::size_t number = 0; number < kMostSpots + kSteps * kSteps; ++number) {
+        if (number >= kMostSpots && patch.spot_count > 0) break;
+        const std::size_t step = number < kMostSpots ? 0 : number - kMostSpots;
+        const float spot[2] = {number < kMostSpots ? kSpots[number][0] : (static_cast<float>(step % kSteps) + 0.53f) / kSteps,
+                               number < kMostSpots ? kSpots[number][1] : (static_cast<float>(step / kSteps) + 0.47f) / kSteps};
+        float start[3];
+        // the cells are of places in front of the walls, the walls themselves are `kLift` farther
+        start[axis] = (cell[axis] + (sign > 0 ? 1.0f : 0.0f)) * size - sign * kLift;
+        start[right] = (cell[right] + spot[0]) * size;
+        start[up] = (cell[up] + spot[1]) * size;
+        const Vector from = to_vector(start);
+        float done = 0;
+        for (int layer = 0; layer < 4 && done < size; ++layer) {
+            Hit hit, over;
+            if (!solids_.cast(from + way * done, way, size - done, hit)) break;
+            const float distance = done + hit.distance;
+            done = distance + 0.01f;
+            const auto colors = colors_.find(hit.chunk);
+            if (hit.is_back || colors == colors_.end() || side_of(hit.normal) != side) continue;
+            const Sample place{from + way * distance, hit.normal};
+            // a floor below a box is in the box
+            if (solids_.cast(place.position + place.normal * kOffset, place.normal, kFar, over) && over.is_back) continue;
+            patch.spots[patch.spot_count++] = place;
+            color = color + colors->second[hit.triangle];
+            break;
+        }
+    }
+    if (patch.spot_count == 0) return false;
+    patch.color = color * (1 / static_cast<float>(patch.spot_count));
+    return true;
+}
+
 std::uint32_t Baker::patch_of(const View &view) {
     if (view.kind != 0) return view.kind;
-    const Vector &position = view.position, &normal = view.normal;
     const float size = view.is_big ? kBig : kSmall;
-    const auto cell = [&](float value) { return static_cast<std::uint64_t>(static_cast<std::int64_t>(std::floor(value / size)) + 0x40000) & 0x7FFFF; };
-    const float x = std::abs(normal.x), y = std::abs(normal.y), z = std::abs(normal.z);
-    const std::uint64_t side = z >= x && z >= y ? (normal.z < 0 ? 5 : 4) : y >= x ? (normal.y < 0 ? 3 : 2) : (normal.x < 0 ? 1 : 0);
-    const std::uint64_t key = cell(position.x) | cell(position.y) << 19 | cell(position.z) << 38 | side << 57 | static_cast<std::uint64_t>(view.is_big) << 60;
-    const auto [found, is_new] = places_.try_emplace(key, static_cast<std::uint32_t>(patches_.size()));
+    const std::uint32_t side = side_of(view.normal);
+    float place[3] = {view.position.x, view.position.y, view.position.z}, cell[3];
+    place[side / 2] += side % 2 == 0 ? kLift : -kLift;
+    std::uint64_t key = static_cast<std::uint64_t>(side) << 57 | static_cast<std::uint64_t>(view.is_big) << 60;
+    for (int axis = 0; axis < 3; ++axis) {
+        cell[axis] = std::floor(place[axis] / size);
+        key |= (static_cast<std::uint64_t>(static_cast<std::int64_t>(cell[axis]) + 0x40000) & 0x7FFFF) << (axis * 19);
+    }
+    const std::uint32_t next = static_cast<std::uint32_t>(patches_.size());
+    const auto [found, is_new] = places_.try_emplace(key, next);
     if (is_new) {
+        Patch patch;
+        patch.is_big = view.is_big;
+        if (find_spots(cell, size, side, patch)) patches_.push_back(std::move(patch));
+        else found->second = kNone;
+    }
+    if (found->second != kNone) return found->second;
+
+    // small things that no ray of the cell meets: the middle of the triangle is the patch
+    const auto [small, is_first] = triangles_seen_.try_emplace(static_cast<std::uint64_t>(view.chunk) << 32 | view.triangle, next);
+    if (is_first) {
         Patch &patch = patches_.emplace_back();
-        patch.place = {position, normal};
+        patch.spots[0] = {view.middle, view.normal};
+        patch.spot_count = 1;
         patch.color = view.color;
         patch.is_big = view.is_big;
     }
-    return found->second;
+    return small->second;
 }
 
 namespace {
@@ -240,12 +319,12 @@ void Baker::add_sky(const Vector *place, std::size_t normals, bool is_patch, std
             views.emplace_back().kind = kNone;
             continue;
         }
-        views.push_back({from + direction * hit.distance, hit.normal, colors->second[hit.triangle], 0, is_patch || hit.distance > kNear});
+        views.push_back({from + direction * hit.distance, hit.normal, colors->second[hit.triangle], hit.middle, hit.chunk, hit.triangle, 0, is_patch || hit.distance > kNear});
     }
     for (std::size_t i = 0; i < normals; ++i) light[i] = light[i] + sky * (visible[i] * shares.of(i));
 }
 
-void Baker::add_bounces(const Vector *place, std::size_t normals, const std::uint32_t *seen, Vector *light) const {
+void Baker::add_bounces(const Vector *place, std::size_t normals, const std::uint32_t *seen, std::uint32_t bounce, Vector *light) const {
     Vector sums[kMostNormals];
     float amounts[kMostNormals];
     Shares shares;
@@ -256,10 +335,12 @@ void Baker::add_bounces(const Vector *place, std::size_t normals, const std::uin
         const std::uint32_t number = *seen++;
         if (number == kNone) continue;
         const Patch &patch = patches_[number];
-        const Vector color{patch.light.x * patch.color.x, patch.light.y * patch.color.y, patch.light.z * patch.color.z};
+        const Vector &from = lights_[std::size_t{number} * options_.bounces + bounce];
+        const Vector color{from.x * patch.color.x, from.y * patch.color.y, from.z * patch.color.z};
         for (std::size_t i = 0; i < normals; ++i) sums[i] = sums[i] + color * amounts[i];
     }
-    for (std::size_t i = 0; i < normals; ++i) light[i] = light[i] + sums[i] * shares.of(i);
+    // unlike the light of the sky nothing makes up for the hidden part of a tilted normal
+    for (std::size_t i = 0; i < normals; ++i) light[i] = light[i] + sums[i] * shares.of(0);
 }
 
 void Baker::set_options(const Options &options) {
@@ -281,27 +362,28 @@ void Baker::solve() {
     if (known == patches_.size()) return;
     // looking around finds more of them, until all that see each other are known: these never need the ones that are found later
     for (; solved_ < patches_.size() && !is_stopped_; ++solved_) {
-        const Sample place = patches_[solved_].place;
+        const std::uint32_t spot_count = patches_[solved_].spot_count;
+        const Sample place = patches_[solved_].spots[0];
         std::vector<View> views;
         std::vector<std::uint32_t> seen;
         Vector light;
-        add_lamps(&place.position, 1, 0, &light);
+        for (std::uint32_t spot = 0; spot < spot_count; ++spot) add_lamps(&patches_[solved_].spots[spot].position, 1, 0, &light);
+        light = light * (1 / static_cast<float>(spot_count));
         add_sky(&place.position, 1, true, views, &light);
         seen.reserve(views.size());
         for (const View &view : views) seen.push_back(patch_of(view));
-        Patch &patch = patches_[solved_];
-        patch.first = patch.light = light;
-        patch.seen = std::move(seen);
+        patches_[solved_].seen = std::move(seen);
+        lights_.resize((solved_ + 1) * options_.bounces);
+        lights_[solved_ * options_.bounces] = light;
     }
     if (is_stopped_) return;
-    std::vector<Vector> next(patches_.size() - known);
     // the last bounce goes to the pixels themselves
     for (std::uint32_t bounce = 1; bounce < options_.bounces; ++bounce) {
         for (std::size_t i = known; i < patches_.size(); ++i) {
-            next[i - known] = patches_[i].first;
-            add_bounces(&patches_[i].place.position, 1, patches_[i].seen.data(), &next[i - known]);
+            Vector light = lights_[i * options_.bounces];
+            add_bounces(&patches_[i].spots[0].position, 1, patches_[i].seen.data(), bounce - 1, &light);
+            lights_[i * options_.bounces + bounce] = light;
         }
-        for (std::size_t i = known; i < patches_.size(); ++i) patches_[i].light = next[i - known];
     }
 }
 
@@ -327,7 +409,7 @@ void Baker::bake(const Vector *places, std::size_t count, std::size_t normals, s
     const std::lock_guard lock(mutex_);
     solve();
     if (is_stopped_) return;
-    for (std::size_t i = 0; i < count; ++i) add_bounces(places + i * (1 + normals), normals, seen.data() + starts[i], light + i * normals);
+    for (std::size_t i = 0; i < count; ++i) add_bounces(places + i * (1 + normals), normals, seen.data() + starts[i], options_.bounces - 1, light + i * normals);
 }
 
 bool Baker::change(std::string_view records) {

@@ -253,7 +253,7 @@ bool Scene::trace(const Vector &from, const Vector &direction, float distance, H
                     if constexpr (kAny) return true;
                     distance = far / size;
                     is_hit = true;
-                    *hit = {distance, entry.id, triangle.number, cross(triangle.first, triangle.second) * sign, area < 0};
+                    *hit = {distance, entry.id, triangle.number, cross(triangle.first, triangle.second) * sign, area < 0, triangle.corner + (triangle.first + triangle.second) * (1.0f / 3)};
                 }
                 return false;
             });

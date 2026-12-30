@@ -44,6 +44,7 @@ struct Hit {
     std::uint32_t chunk = 0, triangle = 0;
     Vector normal;         // of the side that was hit
     bool is_back = false;  // corners go against the clock seen from the front
+    Vector middle;         // of the triangle
 };
 
 class Chunk {

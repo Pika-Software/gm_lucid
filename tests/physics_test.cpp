@@ -378,6 +378,35 @@ void weak_gravity() {
     CHECK(place.awake == 0);
 }
 
+// A force against the movement, like air: what it slows down can rest, together with all it touches. A weak push that makes it faster can not.
+void braking() {
+    Place place;
+    place.floor();
+    std::vector<Id> crates;
+    const ShapePtr crate = cube(20);
+    for (int i = 0; i < 8; ++i) crates.push_back(place.world->add(body(crate, {0, 41.0f * static_cast<float>(i), 20})));
+    const Id rolling = place.world->add(body(ball(24), {0, 100, 64.5f}));
+    place.world->set_velocity(rolling, {0, 20, 0});
+    const float mass = static_cast<float>(place.world->mass(rolling));
+    for (int i = 0; i < 66 * 10; ++i) {
+        const State state = place.at(rolling);
+        const Vector &speed = state.velocity;
+        if (speed.x != 0 || speed.y != 0) place.world->force(rolling, {-1.5f * mass * speed.x, -1.5f * mass * speed.y, 0}, std::nullopt);
+        place.run(1.0 / 66);
+    }
+    CHECK(place.at(rolling).position.z > 60);
+    CHECK(place.awake == 0);
+
+    place.world->tune(Tuning::GravityZ, 0);
+    const Id slow = place.world->add(body(crate, {0, 0, 500}));
+    const float slow_mass = static_cast<float>(place.world->mass(slow));
+    for (int i = 0; i < 66 * 3; ++i) {
+        place.world->force(slow, {3 * slow_mass, 0, 0}, std::nullopt);
+        place.run(1.0 / 66);
+    }
+    CHECK_NEAR(place.at(slow).velocity.x, 9, 1);
+}
+
 void lift() {
     Place place;
     place.floor();
@@ -1584,7 +1613,7 @@ void memory() {
 }
 
 const std::pair<const char *, void (*)()> kTests[] = {
-    {"shapes", shapes}, {"fall", fall}, {"tower", tower}, {"velocity", velocity}, {"gravity", gravity}, {"weak_gravity", weak_gravity}, {"lift", lift}, {"far_away", far_away}, {"ride", ride}, {"ride_drag", ride_drag}, {"ride_ends", ride_ends}, {"follow_free", follow_free}, {"follow_push", follow_push}, {"follow_struck", follow_struck}, {"follow_taken", follow_taken}, {"parked", parked}, {"pull", pull}, {"properties", properties},
+    {"shapes", shapes}, {"fall", fall}, {"tower", tower}, {"velocity", velocity}, {"gravity", gravity}, {"weak_gravity", weak_gravity}, {"braking", braking}, {"lift", lift}, {"far_away", far_away}, {"ride", ride}, {"ride_drag", ride_drag}, {"ride_ends", ride_ends}, {"follow_free", follow_free}, {"follow_push", follow_push}, {"follow_struck", follow_struck}, {"follow_taken", follow_taken}, {"parked", parked}, {"pull", pull}, {"properties", properties},
     {"bounce", bounce}, {"fast", fast}, {"layers", layers}, {"rays", rays}, {"sweeps", sweeps}, {"limits", limits}, {"short_steps", short_steps}, {"same", same}, {"rewind_same", rewind_same}, {"rewind_changes", rewind_changes}, {"rewind_cost", rewind_cost}, {"correct_same", correct_same}, {"correct_asleep", correct_asleep}, {"correct_pile", correct_pile}, {"guess", guess}, {"tip", tip},
 };
 

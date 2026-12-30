@@ -1195,7 +1195,8 @@ bool World::force(Id id, const Vector &force, const std::optional<Vector> &posit
     if (position) drive.torque += JPH::Vec3(meters(*position) - body->GetCenterOfMassPosition()).Cross(whole);
     limit(drive.force, kMostForce);
     limit(drive.torque, kMostForce);
-    inner_->bodies().ActivateBody(body->GetID());
+    // this also starts the time until it sleeps again. A force that only slows it down must not: with one in every tick it never rests, nor does what it touches
+    if (!body->IsActive() || body->GetLinearVelocity().Dot(meters(force)) >= 0) inner_->bodies().ActivateBody(body->GetID());
     inner_->log({.kind = Input::Kind::Force, .has_other = position.has_value(), .body = id, .vector = force, .other = position.value_or(Vector{})});
     return true;
 }

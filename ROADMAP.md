@@ -51,9 +51,9 @@ Decided with the owner on 2026-12-30:
 Steps:
 
 - [x] Benchmark against the physics of the engine
-- [x] Core: worlds, shapes, bodies, rays and sweeps, limits, fuzzer. `lucid.physics`, nothing in Dreamwork uses it yet
-- [ ] Scenes of Dreamwork on it: ground of levels, displacements, props, holes, edits, loading and unloading by chunks
-- [ ] Lifts and doors with crates, stacks and a player, rising ground that pushes
+- [x] Core: worlds, shapes, bodies, rays and sweeps, limits, fuzzer. `lucid.physics`
+- [x] Scenes of Dreamwork on it, `std/ecs/physics_lucid.lua`: ground of levels, displacements, props, holes, edits. Ground is loaded in groups around awake bodies. Bodies that sleep for 5 seconds are parked: they are walls until something comes near, 5 seconds later their ground goes too
+- [ ] Lifts and doors with a player, rising ground that pushes. Crates and stacks ride and get pushed already
 - [ ] Portals: `PhysicsSystem::SetSimCollideBodyVsBody` replaces the collision of two bodies, so a wall can be open only inside of the frame. Stacks across a portal first, they are the hard case
 - [ ] Clients simulate around the player
 - [ ] Joints, ragdolls, vehicles, floating
@@ -71,6 +71,9 @@ Benchmark, boxes of 40 units on a flat floor, one thread, Ryzen 5900X, `dw-tests
 
 - The deterministic build gives the same bits on Linux and Windows ( Wine ), with SSE 4.2 and AVX2 and with any number of threads. AVX2 gains almost nothing, so SSE 4.2 is enough.
 - Contacts above the limit of a world are dropped and things fall through the floor: the limits have to be high and reported.
-- Things rest below 2 units/s, Jolt has 1.2: then all towers of ten rest, after 6 s. 2000 boxes in one pile need 16 s with every setting that was tried.
+- Things rest below 2 units/s, Jolt has 1.2: with that some towers of ten never rest.
+- Things may be 0.2 units inside of each other, Jolt has 0.8: that can be seen. Towers of ten rest after 1.5 s then ( 6 s before ), piles of 1000 after 2 s. A pile of 2000 never does, before it did after 16 s.
 - Jolt wakes nobody when a body is removed or changed, the core does.
+- What lies on a kinematic body gets every change of its speed at once, friction alone is too slow. Drag counts relative to it, or a ball is left behind.
+- An awake kinematic body wakes everything on it, so nothing but `carry` and `place` may wake one.
 - A shape that only touches something has no clear normal for a sweep. The core makes the shape 0.004 units smaller and gives the fraction of the real one.

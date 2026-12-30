@@ -11,6 +11,7 @@
 
 #include <memory>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 
 #if defined(_WIN32)
@@ -30,7 +31,7 @@ namespace {
 using namespace lua;
 
 // The protocol of the `lucid` table. Raise it when Dreamwork has to know about a change.
-constexpr int kVersion = 5;
+constexpr int kVersion = 6;
 
 #if defined(LUCID_CLIENT)
 // Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
@@ -848,8 +849,22 @@ int audio_tune(lua_State *L) {
     return use_audio(L, Part::Scene, [&](audio::Engine &engine, Id) { engine.tune(*tuning, value); });
 }
 
+// A string of 32 bit numbers or a list.
 template <typename T>
 std::vector<T> check_array(lua_State *L, int index, const char *name) {
+    if (lua_type(L, index) == Table) {
+        const int list = index < 0 ? lua_gettop(L) + index + 1 : index;
+        const std::size_t size = lua_objlen(L, list);
+        if (size > (std::size_t{1} << 24)) throw Fault(std::string(name) + " has too many numbers");
+        std::vector<T> out(size);
+        for (std::size_t i = 0; i < size; ++i) {
+            lua_rawgeti(L, list, static_cast<int>(i + 1));
+            if constexpr (std::is_integral_v<T>) out[i] = static_cast<T>(check_integer(L, -1, name, -2147483648.0, 2147483647.0));
+            else out[i] = static_cast<T>(check_number(L, -1, name));
+            lua_settop(L, -2);
+        }
+        return out;
+    }
     const auto bytes = check_string(L, index, name);
     if (bytes.size() % sizeof(T) != 0) throw Fault(std::string(name) + " must have 4 bytes for each number");
     std::vector<T> out(bytes.size() / sizeof(T));
@@ -952,6 +967,7 @@ physics::ShapeJob check_shape(lua_State *L) {
     option(L, "counts", [&](const char *name) { job.counts = check_array<std::int32_t>(L, -1, name); });
     option(L, "triangles", [&](const char *name) { job.triangles = check_array<std::int32_t>(L, -1, name); });
     option(L, "surfaces", [&](const char *name) { job.surfaces = check_array<std::int32_t>(L, -1, name); });
+    option(L, "lenient", [&](const char *) { job.lenient = lua_toboolean(L, -1) != 0; });
     // friction, elasticity and density of each one, its id is the place in the list from 0
     option(L, "materials", [&](const char *name) {
         const auto values = check_array<float>(L, -1, name);
@@ -1073,8 +1089,10 @@ int use_body(lua_State *L, Use use) {
     return 1;
 }
 
+// world, body, quiet?
 int physics_remove(lua_State *L) {
-    return use_body(L, [](physics::World &world, Id body) { return world.remove(body); });
+    const bool quiet = lua_toboolean(L, 3) != 0;
+    return use_body(L, [&](physics::World &world, Id body) { return world.remove(body, quiet); });
 }
 
 // world, body, name, value

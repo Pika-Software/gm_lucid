@@ -119,6 +119,20 @@ struct Place {
 // --- shapes
 
 void shapes() {
+    {
+        ShapeJob job;
+        job.materials = {{}};
+        add_box(job, {0, 0, 0}, {10, 10, 10});
+        add_box(job, {20, 0, 0}, {30, 10, 0});
+        CHECK(build(job).shape == nullptr);
+        job.lenient = true;
+        const ShapePtr rest = shape(job);
+        CHECK(rest != nullptr && std::abs(rest->volume() - 1000) < 1);
+        job.counts = {8};
+        job.surfaces = {0};
+        job.points.erase(job.points.begin(), job.points.begin() + 24);
+        CHECK(build(job).shape == nullptr);
+    }
     CHECK_NEAR(cube(16)->volume(), 32 * 32 * 32, 5);
     CHECK_NEAR(cube(16)->radius(), 16 * std::sqrt(3.0), 0.01);
     CHECK_NEAR(ball(10)->volume(), 4.0 / 3 * 3.14159265 * 1000, 1);
@@ -346,6 +360,21 @@ void gravity() {
     CHECK_NEAR(place.at(a).velocity.z, 0, 0.1);
 }
 
+// Hanging in the air is not resting, however weak the gravity is. Without any it is.
+void weak_gravity() {
+    Place place;
+    place.floor();
+    const Id slow = place.world->add(body(cube(16), {0, 0, 200})), still = place.world->add(body(cube(16), {100, 0, 200}));
+    CHECK(place.world->set_gravity(slow, Vector{0, 0, -3}) && place.world->set_gravity(still, Vector{}));
+    place.run(3);
+    CHECK_NEAR(place.at(slow).velocity.z, -9, 1);
+    CHECK_NEAR(place.at(still).position.z, 200, 0.001);
+    CHECK(place.awake == 1);
+    place.run(12);
+    CHECK_NEAR(place.at(slow).position.z, 16, 0.5);
+    CHECK(place.awake == 0);
+}
+
 void lift() {
     Place place;
     place.floor();
@@ -368,8 +397,8 @@ void lift() {
     CHECK_NEAR(place.at(plate).position.z, 205, 0.01);
     CHECK_NEAR(place.at(crate).position.z, 220, 1);
     CHECK_NEAR(place.at(crate).position.x, 20, 2);
-    // the sudden stop throws it up, so it flies on a bit
-    CHECK(place.at(crate).position.y > 100 && place.at(crate).position.y < 120);
+    // it stops with it
+    CHECK_NEAR(place.at(crate).position.y, 100, 0.5);
     CHECK(place.awake == 0);
     // in the next step
     CHECK(place.world->carry(plate, {0, 100, 200}, {}, 0));
@@ -379,6 +408,152 @@ void lift() {
     CHECK(place.world->place(plate, {500, 0, 5}, {}));
     place.run(2);
     CHECK_NEAR(place.at(crate).position.z, 10, 1);
+}
+
+// A floor that could move does not wake everybody when one of them goes.
+void far_away() {
+    Place place;
+    place.world->add(body(box({-1000, -1000, -5}, {1000, 1000, 0}), {0, 0, 0}, Kind::Kinematic));
+    const Id gone = place.world->add(body(cube(16), {-300, 0, 16}));
+    place.world->add(body(cube(16), {300, 0, 16}));
+    const Id below = place.world->add(body(cube(16), {0, 0, 16})), above = place.world->add(body(cube(16), {0, 0, 48}));
+    place.run(3);
+    CHECK(place.awake == 0);
+    CHECK(place.world->remove(gone));
+    place.run(0.1);
+    CHECK(place.awake == 0);
+    CHECK(place.world->remove(below));
+    place.run(3);
+    CHECK_NEAR(place.at(above).position.z, 16, 0.5);
+}
+
+// What lies on something that moves stays at its place on it: stacks, sudden starts and stops, turns.
+void ride() {
+    Place place;
+    place.floor();
+    const Vector start{0, 0, 105};
+    const Id plate = place.world->add(body(box({-100, -100, -5}, {100, 100, 5}), start, Kind::Kinematic));
+    std::vector<Id> stack;
+    for (int i = 0; i < 4; ++i) stack.push_back(place.world->add(body(cube(16), {40, 0, 126.2f + static_cast<float>(i) * 32})));
+    const Id round = place.world->add(body(ball(10), {-50, 20, 120}));
+    const Id beside = place.world->add(body(cube(16), {150, 0, 16}));
+    place.run(3);
+    std::vector<Vector> rests;
+    for (const Id id : stack) rests.push_back(place.at(id).position);
+    const Vector round_rest = place.at(round).position, beside_rest = place.at(beside).position;
+
+    // every: 1 moves in each step, 3 in each third one
+    const auto leg = [&](int every, Vector from, Vector way) {
+        float worst = 0;
+        for (int i = 1; i <= 60; ++i) {
+            const float part = static_cast<float>((i - 1) / every + 1) / static_cast<float>(60 / every);
+            const Vector at{from.x + way.x * part, from.y + way.y * part, from.z + way.z * part};
+            if ((i - 1) % every == 0) place.world->carry(plate, {start.x + at.x, start.y + at.y, start.z + at.z}, {}, 0);
+            place.world->step(kTick, 1);
+            for (std::size_t k = 0; k < stack.size(); ++k) {
+                const Vector now = place.at(stack[k]).position;
+                worst = std::max({worst, std::abs(now.x - rests[k].x - at.x), std::abs(now.y - rests[k].y - at.y), std::abs(now.z - rests[k].z - at.z)});
+            }
+        }
+        return worst;
+    };
+    CHECK_NEAR(leg(1, {}, {120, 60, 0}), 0, 0.5);
+    CHECK_NEAR(leg(3, {120, 60, 0}, {-120, -60, 0}), 0, 0.5);
+    CHECK_NEAR(leg(1, {}, {0, 0, 120}), 0, 0.5);
+    CHECK_NEAR(leg(1, {0, 0, 120}, {0, 0, -120}), 0, 0.5);
+    const Vector now = place.at(round).position;
+    CHECK_NEAR(now.x, round_rest.x, 15);
+    CHECK_NEAR(now.y, round_rest.y, 15);
+    CHECK_NEAR(place.at(beside).position.x, beside_rest.x, 0.01);
+    place.world->remove(round);
+
+    // ten times around
+    const auto angle = [](double turn) { return Rotation{0, 0, static_cast<float>(std::sin(turn / 2)), static_cast<float>(std::cos(turn / 2))}; };
+    constexpr double kPi = 3.14159265358979;
+    for (int i = 1; i <= 600; ++i) {
+        place.world->carry(plate, start, angle(i * kPi / 30), 0);
+        place.world->step(kTick, 1);
+    }
+    place.run(1);
+    for (std::size_t k = 0; k < stack.size(); ++k) {
+        CHECK_NEAR(place.at(stack[k]).position.x, rests[k].x, 1);
+        CHECK_NEAR(place.at(stack[k]).position.y, rests[k].y, 1);
+        CHECK(std::abs(place.at(stack[k]).rotation.w) > 0.999f);
+    }
+    place.run(2);
+    CHECK(place.awake == 0);
+}
+
+// Drag does not leave a ball behind that nothing else holds, however the plate moves.
+void ride_drag() {
+    for (const int every : {1, 3}) {
+        Place place;
+        const Id plate = place.world->add(body(box({-100, -100, -5}, {100, 100, 5}), {0, 0, 0}, Kind::Kinematic));
+        BodySettings options = body(ball(10), {0, 0, 15});
+        options.damping = options.turn_damping = 0.05f;
+        const Id round = place.world->add(options);
+        place.run(1);
+        const float rest = place.at(round).position.x;
+        for (int i = 0; i < 270; ++i) {
+            if (i % every == 0) place.world->carry(plate, {static_cast<float>(i + every), 0, 0}, {}, 0);
+            place.world->step(kTick, 1);
+        }
+        CHECK_NEAR(place.at(round).position.x, rest + 270, 0.5);
+        place.run(1);
+        CHECK_NEAR(place.at(round).position.x, rest + 270, 0.5);
+    }
+}
+
+// A wall holds it back, and it does not jump off when the plate stops. Without the plate it flies on.
+void ride_ends() {
+    Place place;
+    place.floor();
+    place.world->add(body(box({-8, -100, 0}, {8, 100, 200}), {100, 0, 0}, Kind::Static));
+    const Id plate = place.world->add(body(box({-60, -60, -5}, {60, 60, 5}), {0, 0, 25}, Kind::Kinematic));
+    const Id crate = place.world->add(body(cube(16), {30, 0, 46}));
+    place.run(2);
+    float fastest = 0;
+    for (int i = 1; i <= 100; ++i) {
+        place.world->carry(plate, {static_cast<float>(std::min(i, 70)), 0, 25}, {}, 0);
+        place.world->step(kTick, 1);
+        fastest = std::max(fastest, std::abs(place.at(crate).velocity.x));
+    }
+    CHECK_NEAR(place.at(crate).position.x, 76, 1);
+    CHECK(fastest < 80);
+    place.run(1);
+    CHECK(place.awake == 0);
+
+    for (int i = 1; i <= 30; ++i) {
+        place.world->carry(plate, {static_cast<float>(70 - 3 * i), 0, 25}, {}, 0);
+        place.world->step(kTick, 1);
+    }
+    CHECK_NEAR(place.at(crate).position.x, -14, 1);
+    place.world->remove(plate);
+    place.run(0.2);
+    CHECK_NEAR(place.at(crate).velocity.x, -198, 5);
+}
+
+// Parked bodies are walls and wake nobody, also when they are let go.
+void parked() {
+    Place place;
+    place.floor();
+    const Id low = place.world->add(body(cube(16), {0, 0, 16})), high = place.world->add(body(cube(16), {0, 0, 48}));
+    const Id plate = place.world->add(body(box({-50, -50, -1}, {50, 50, 0}), {500, 0, 0}, Kind::Static));
+    place.run(3);
+    CHECK(place.awake == 0);
+    CHECK(place.world->set(low, Property::Parked, 1) && !place.world->set_velocity(low, {0, 0, 100}));
+    CHECK(place.world->remove(plate, true));
+    place.run(0.1);
+    CHECK(place.awake == 0);
+    CHECK(place.world->set(low, Property::Parked, 0));
+    place.run(0.1);
+    CHECK(place.awake == 0);
+    CHECK(place.world->set_velocity(high, {200, 0, 0}));
+    place.run(0.1);
+    CHECK(place.awake >= 1);
+    place.run(4);
+    CHECK_NEAR(place.at(high).position.z, 16, 1);
+    CHECK_NEAR(place.at(low).position.z, 16, 1);
 }
 
 void pull() {
@@ -750,7 +925,7 @@ std::uint64_t hash(int threads) {
     return value;
 }
 
-constexpr std::uint64_t kHash = 0x51a4978eafdbf47a;  // another one after a change of Jolt or of what the test does
+constexpr std::uint64_t kHash = 0xf3522d287c47d130;  // another one after a change of Jolt or of what the test does
 
 void same() {
     const std::uint64_t wanted = hash(0);
@@ -819,7 +994,7 @@ void memory() {
 }
 
 const std::pair<const char *, void (*)()> kTests[] = {
-    {"shapes", shapes}, {"fall", fall}, {"tower", tower}, {"velocity", velocity}, {"gravity", gravity}, {"lift", lift}, {"pull", pull}, {"properties", properties},
+    {"shapes", shapes}, {"fall", fall}, {"tower", tower}, {"velocity", velocity}, {"gravity", gravity}, {"weak_gravity", weak_gravity}, {"lift", lift}, {"far_away", far_away}, {"ride", ride}, {"ride_drag", ride_drag}, {"ride_ends", ride_ends}, {"parked", parked}, {"pull", pull}, {"properties", properties},
     {"bounce", bounce}, {"fast", fast}, {"layers", layers}, {"rays", rays}, {"sweeps", sweeps}, {"limits", limits}, {"same", same},
 };
 

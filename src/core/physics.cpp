@@ -53,6 +53,7 @@ constexpr float kMostForce = 1e12f;
 constexpr float kMostChange = 1e7f;      // of a speed or a spin in one second, more overflows
 constexpr std::size_t kMostContacts = 65536;  // in one step that are told
 constexpr std::int32_t kMostCorners = 1024;   // of one piece, inner ones too
+constexpr float kLying = 0.02f;               // meters: so close to something it lies on it, the solver keeps contacts up to here
 constexpr std::size_t kMostSurfaces = 32;     // of a mesh
 
 JPH::Vec3 meters(const Vector &v) { return JPH::Vec3(v.x, v.y, v.z) / kMeter; }
@@ -232,6 +233,18 @@ private:
     const Filter &filter_;
 };
 
+// Dynamic bodies that are not in a sorted list and can collide with this one.
+class Loose final : public JPH::BodyFilter {
+public:
+    Loose(const JPH::Body &base, const std::vector<JPH::BodyID> &known) : base_(base), known_(known) {}
+    bool ShouldCollide(const JPH::BodyID &body) const override { return !std::binary_search(known_.begin(), known_.end(), body); }
+    bool ShouldCollideLocked(const JPH::Body &body) const override { return body.IsDynamic() && base_.GetCollisionGroup().CanCollide(body.GetCollisionGroup()); }
+
+private:
+    const JPH::Body &base_;
+    const std::vector<JPH::BodyID> &known_;
+};
+
 // How much smaller a shape is made for queries. Where two only touch, Jolt can not tell the side: with this they are 0.004 units
 // apart, a box can be moved along the floor that it stands on.
 float shrink_of(const JPH::Shape &shape) { return std::min(1e-4f / std::max(shape.GetInnerRadius(), 1e-5f), 0.02f); }
@@ -239,6 +252,7 @@ float shrink_of(const JPH::Shape &shape) { return std::min(1e-4f / std::max(shap
 // What pushes a body in every step.
 struct Drive {
     std::optional<JPH::Vec3> gravity{};
+    float fall = 0;  // how fast it fell in the last step
     JPH::Vec3 force = JPH::Vec3::sZero(), torque = JPH::Vec3::sZero();  // for one step
     bool pushed = false;
 
@@ -485,9 +499,14 @@ JPH::ShapeRefC make(const ShapeJob &job) {
         if (static_cast<std::size_t>(count) > corners - at) throw ShapeFault{"a piece has too few corners"};
         points.clear();
         for (std::int32_t i = 0; i < count; ++i) points.push_back(corner(at++));
-        pieces.push_back(make_piece(points, surfaces[surface(piece)], piece));
+        try {
+            pieces.push_back(make_piece(points, surfaces[surface(piece)], piece));
+        } catch (const ShapeFault &) {
+            if (!job.lenient) throw;
+        }
     }
     if (at != corners) throw ShapeFault{"corners without a piece"};
+    if (pieces.empty()) throw ShapeFault{"all pieces are flat"};
     if (pieces.size() == 1) return pieces[0];
     JPH::StaticCompoundShapeSettings settings;
     for (const JPH::ShapeRefC &piece : pieces) settings.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), piece);
@@ -516,7 +535,7 @@ std::optional<Property> find_property(std::string_view name) {
     static constexpr std::pair<std::string_view, Property> kNames[] = {
         {"mass", Property::Mass},         {"friction", Property::Friction}, {"elasticity", Property::Elasticity}, {"damping", Property::Damping}, {"turn_damping", Property::TurnDamping},
         {"max_speed", Property::MaxSpeed}, {"max_spin", Property::MaxSpin},  {"contents", Property::Contents},     {"group", Property::Group},     {"fast", Property::Fast},
-        {"frozen", Property::Frozen},
+        {"frozen", Property::Frozen},     {"parked", Property::Parked},
     };
     for (const auto &[text, property] : kNames) {
         if (text == name) return property;
@@ -567,6 +586,7 @@ struct World::Inner {
         system.SetContactListener(&listener);
         JPH::PhysicsSettings tuned;
         tuned.mPointVelocitySleepThreshold = 2 / kMeter;  // with the 1.2 of Jolt some towers never rest
+        tuned.mPenetrationSlop = 0.005f;  // how deep things rest in each other: with the 0.02 of Jolt 0.8 units, that can be seen
         system.SetPhysicsSettings(tuned);
     }
 
@@ -591,10 +611,15 @@ struct World::Inner {
     // also a frozen one
     static bool is_frozen(const JPH::Body &body) { return body.IsStatic() && body.GetMotionPropertiesUnchecked() != nullptr; }
 
+    // Only what can fall: an awake kinematic body wakes everything on it, a floor would do that for things far away.
     void wake_around(const JPH::AABox &box) {
         JPH::AABox near = box;
         near.ExpandBy(JPH::Vec3::sReplicate(0.05f));
-        bodies().ActivateBodiesInAABox(near, JPH::SpecifiedBroadPhaseLayerFilter(JPH::BroadPhaseLayer(1)), {});
+        JPH::AllHitCollisionCollector<JPH::CollideShapeBodyCollector> found;
+        system.GetBroadPhaseQuery().CollideAABox(near, found, JPH::SpecifiedBroadPhaseLayerFilter(JPH::BroadPhaseLayer(1)));
+        for (const JPH::BodyID &id : found.mHits) {
+            if (find_dynamic(id.GetIndexAndSequenceNumber() + 1) != nullptr) bodies().ActivateBody(id);
+        }
     }
 
     void forget_drive(Id id) {
@@ -613,12 +638,87 @@ struct World::Inner {
         shapes[id.GetIndex()] = nullptr;
     }
 
-    void remove(JPH::Body &body) {
+    void remove(JPH::Body &body, bool quiet) {
         const JPH::BodyID id = body.GetID();
         const JPH::AABox box = body.GetWorldSpaceBounds();
         drives.erase(id.GetIndexAndSequenceNumber() + 1);
         destroy(id);
-        wake_around(box);
+        if (!quiet) wake_around(box);
+    }
+
+    // All bodies that lie on this one, and on those.
+    std::vector<JPH::Body *> riders_of(const JPH::Body &base) const {
+        JPH::CollideShapeSettings settings;
+        settings.mMaxSeparationDistance = kLying;
+        settings.mActiveEdgeMode = JPH::EActiveEdgeMode::CollideWithAll;
+        const JPH::SpecifiedBroadPhaseLayerFilter moving(JPH::BroadPhaseLayer(1));
+        std::vector<JPH::Body *> riders;
+        std::vector<JPH::BodyID> known, found;
+        const JPH::Body *below = &base;
+        for (std::size_t next = 0;; below = riders[next++]) {
+            JPH::AllHitCollisionCollector<JPH::CollideShapeCollector> hits;
+            const JPH::DefaultObjectLayerFilter layer(layers, below->GetObjectLayer());
+            const JPH::RMat44 center = below->GetCenterOfMassTransform();
+            system.GetNarrowPhaseQueryNoLock().CollideShape(below->GetShape(), JPH::Vec3::sReplicate(1), center, settings, center.GetTranslation(), hits, moving, layer, Loose(base, known));
+            found.clear();
+            for (const auto &hit : hits.mHits) {
+                const JPH::Body *body = find(hit.mBodyID2.GetIndexAndSequenceNumber() + 1);
+                const auto drive = drives.find(hit.mBodyID2.GetIndexAndSequenceNumber() + 1);
+                if (drive != drives.end() && drive->second.pulled) continue;
+                const JPH::Vec3 down = drive == drives.end() ? system.GetGravity() * body->GetMotionProperties()->GetGravityFactor() : gravity_of(*body, drive->second);
+                const JPH::Vec3 side = hit.mPenetrationAxis;  // out of the lower one
+                if (-side.Dot(down) > 0.5f * side.Length() * down.Length()) found.push_back(hit.mBodyID2);
+            }
+            std::sort(found.begin(), found.end());
+            found.erase(std::unique(found.begin(), found.end()), found.end());
+            for (const JPH::BodyID &id : found) riders.push_back(find(id.GetIndexAndSequenceNumber() + 1));
+            known.insert(known.end(), found.begin(), found.end());
+            std::sort(known.begin(), known.end());
+            if (next >= riders.size()) return riders;
+        }
+    }
+
+    // Solves start + angle x start = end.
+    static JPH::Vec3 start_of(JPH::Vec3Arg end, JPH::Vec3Arg angle) {
+        const float square = angle.LengthSq();
+        return (end - angle.Cross(end) + angle * angle.Dot(end)) / (1 + square);
+    }
+
+    // Moves a kinematic body in the next step. Friction alone needs time until what lies on it is as fast, so it gets the change at once.
+    // The air moves with it: else drag takes a bit of the speed in every step, and what rolls does not stand still when the base stops.
+    void carry(JPH::Body &base, Drive &drive, float time) {
+        const JPH::Vec3 old_speed = base.GetLinearVelocity(), old_spin = base.GetAngularVelocity();
+        if (drive.arrived) {
+            // else it would go on with this speed
+            bodies().SetLinearAndAngularVelocity(base.GetID(), JPH::Vec3::sZero(), JPH::Vec3::sZero());
+            drive.carried = false;
+        } else {
+            bodies().MoveKinematic(base.GetID(), drive.goal, *drive.goal_rotation, std::max(drive.time, time));
+            drive.time -= time;
+            drive.arrived = drive.time < time * 0.001f;
+        }
+        const JPH::Vec3 speed = base.GetLinearVelocity(), spin = base.GetAngularVelocity();
+        const float turns = spin.Length();
+        if (turns < 1e-5f && old_spin.LengthSq() < 1e-10f && speed.LengthSq() < 1e-6f && old_speed.LengthSq() < 1e-6f) return;
+
+        const JPH::Quat turn = turns > 1e-5f ? JPH::Quat::sRotation(spin / turns, turns * time) : JPH::Quat::sIdentity();
+        for (JPH::Body *rider : riders_of(base)) {
+            const JPH::Vec3 arm(rider->GetCenterOfMassPosition() - base.GetCenterOfMassPosition());
+            // a step goes straight on: from this start it ends at the right place of the circle
+            const JPH::Vec3 start = start_of(turn * arm, spin * time);
+            const JPH::Vec3 before = old_speed + old_spin.Cross(start_of(arm, old_spin * time)), now = speed + spin.Cross(start);
+            const JPH::Vec3 velocity = rider->GetLinearVelocity();
+            // something holds it back, only the friction pulls
+            if (velocity.Dot(before) < 0.5f * before.LengthSq()) continue;
+            bodies().ActivateBody(rider->GetID());
+            const JPH::MotionProperties &motion = *rider->GetMotionProperties();
+            const float kept = std::max(1 - motion.GetLinearDamping() * time, 0.5f), kept_spin = std::max(1 - motion.GetAngularDamping() * time, 0.5f);
+            rider->SetLinearVelocityClamped(velocity + now / kept - before);
+            rider->SetAngularVelocityClamped(rider->GetAngularVelocity() + spin / kept_spin - old_spin);
+            if (const float length = (start - arm).Length(); length > 1e-6f && length < 0.05f) {
+                bodies().SetPosition(rider->GetID(), rider->GetPosition() + start - arm, JPH::EActivation::DontActivate);
+            }
+        }
     }
 
     JPH::Vec3 gravity_of(const JPH::Body &body, const Drive &drive) const {
@@ -634,20 +734,18 @@ struct World::Inner {
                 entry = drives.erase(entry);
                 continue;
             }
-            const JPH::BodyID id = body->GetID();
             if (drive.carried && body->IsKinematic()) {
-                if (drive.arrived) {
-                    // else it would go on with this speed
-                    bodies().SetLinearAndAngularVelocity(id, JPH::Vec3::sZero(), JPH::Vec3::sZero());
-                    drive.carried = false;
-                } else {
-                    bodies().MoveKinematic(id, drive.goal, *drive.goal_rotation, std::max(drive.time, time));
-                    drive.time -= time;
-                    drive.arrived = drive.time < time * 0.001f;
-                }
+                carry(*body, drive, time);
             } else if (body->IsDynamic() && body->IsActive()) {
                 if (drive.pulled) pull_body(*body, drive, gravity_of(*body, drive), time);
-                if (drive.gravity) body->AddForce(*drive.gravity / body->GetMotionProperties()->GetInverseMass());
+                if (drive.gravity) {
+                    body->AddForce(*drive.gravity / body->GetMotionProperties()->GetInverseMass());
+                    // weak gravity needs longer than the sleep timer to make it fast, nothing holds it as long as it gets faster
+                    const float strength = drive.gravity->Length();
+                    const float fall = strength > 0 ? body->GetLinearVelocity().Dot(*drive.gravity) / strength : 0;
+                    if (strength > 0 && fall - drive.fall > 0.5f * strength * time) body->ResetSleepTimer();
+                    drive.fall = fall;
+                }
                 if (drive.pushed) push(*body, drive.force, drive.torque, time);
             }
             ++entry;
@@ -769,10 +867,10 @@ Id World::add(const BodySettings &settings) {
     return id.GetIndexAndSequenceNumber() + 1;
 }
 
-bool World::remove(Id id) {
+bool World::remove(Id id, bool quiet) {
     JPH::Body *body = inner_->find(id);
     if (body == nullptr) return false;
-    inner_->remove(*body);
+    inner_->remove(*body, quiet);
     return true;
 }
 
@@ -818,7 +916,8 @@ bool World::set(Id id, Property property, double number) {
         if (!body->IsDynamic()) return false;
         bodies.SetMotionQuality(body_id, value != 0 ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete);
         break;
-    case Property::Frozen: {
+    case Property::Frozen:
+    case Property::Parked: {
         const bool frozen = Inner::is_frozen(*body);
         if (!frozen && !body->IsDynamic()) return false;
         if (frozen == (value != 0)) return true;
@@ -829,13 +928,13 @@ bool World::set(Id id, Property property, double number) {
         if (frozen) {
             bodies.SetMotionType(body_id, JPH::EMotionType::Dynamic, JPH::EActivation::DontActivate);
             bodies.SetObjectLayer(body_id, *layer);
-            bodies.ActivateBody(body_id);
+            if (property == Property::Frozen) bodies.ActivateBody(body_id);
         } else {
             bodies.SetLinearAndAngularVelocity(body_id, JPH::Vec3::sZero(), JPH::Vec3::sZero());
             bodies.SetMotionType(body_id, JPH::EMotionType::Static, JPH::EActivation::DontActivate);
             bodies.SetObjectLayer(body_id, *layer);
         }
-        inner_->wake_around(body->GetWorldSpaceBounds());
+        if (property == Property::Frozen) inner_->wake_around(body->GetWorldSpaceBounds());
         return true;
     }
     }

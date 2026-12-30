@@ -41,6 +41,7 @@ struct ShapeJob {
     std::vector<std::int32_t> triangles{}; // Mesh: three indices from 0, counter clockwise seen from outside. Only for static and kinematic bodies
     std::vector<Material> materials{};     // at least one, at most 32 for a mesh
     std::vector<std::int32_t> surfaces{};  // the material of every piece or triangle, empty: the first one
+    bool lenient = false;                  // Hulls: leaves out pieces that are flat, for maps. An error if none is left
 };
 
 // Bodies of all worlds can share it.
@@ -74,7 +75,7 @@ struct WorldSettings {
 
 enum class Kind : std::uint8_t {
     Static,
-    Kinematic,  // moves only by carry(), nothing stops it, takes along what lies on it
+    Kinematic,  // moves only by carry(), nothing stops it. What lies on it keeps its place on it, also stacks and when it starts or stops at once
     Dynamic,
 };
 
@@ -96,7 +97,7 @@ struct BodySettings {
     bool asleep = false;
 };
 
-enum class Property : std::uint8_t { Mass, Friction, Elasticity, Damping, TurnDamping, MaxSpeed, MaxSpin, Contents, Group, Fast, Frozen };
+enum class Property : std::uint8_t { Mass, Friction, Elasticity, Damping, TurnDamping, MaxSpeed, MaxSpin, Contents, Group, Fast, Frozen, Parked };
 std::optional<Property> find_property(std::string_view name);
 enum class Tuning : std::uint8_t { GravityX, GravityY, GravityZ, SleepSpeed, SleepTime, HitSpeed, Iterations };
 std::optional<Tuning> find_tuning(std::string_view name);
@@ -165,7 +166,9 @@ public:
     // 0 if the world is full or the shape does not fit to the kind.
     Id add(const BodySettings &settings);
     // Everything below is `false` if there is no such body or it is of the wrong kind. What lies on a body wakes up if it goes away or changes.
-    bool remove(Id body);
+    // A quiet removal wakes nobody: something else is already in its place.
+    bool remove(Id body, bool quiet = false);
+    // A frozen body does not move and carries others like a wall. Parked is the same, but the change wakes nobody, not even the body itself.
     bool set(Id body, Property property, double value);
     bool set_shape(Id body, ShapePtr shape);
     // Puts it there, without a way.

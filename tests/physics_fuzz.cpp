@@ -122,9 +122,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *input, std::size_t siz
             if (const Id made = world->add(next)) bodies.push_back(made);
             break;
         }
-        case 5: world->remove(body); break;
+        case 5: world->remove(body, in.byte() % 2 == 0); break;
         case 6:
-        case 7: world->set(body, static_cast<Property>(in.byte() % 11), static_cast<double>(in.number())); break;
+        case 7: world->set(body, static_cast<Property>(in.byte() % 12), static_cast<double>(in.number())); break;
         case 8: world->set_shape(body, shape); break;
         case 9: world->place(body, in.vector(), in.rotation()); break;
         case 10: world->carry(body, in.vector(), in.rotation(), in.number()); break;

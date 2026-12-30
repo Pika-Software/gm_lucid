@@ -17,7 +17,7 @@
 
 ## Next, in this order
 
-1. Physics ( Jolt )
+1. Physics ( Jolt ), see "Physics" below
 2. WebRTC data channels
 3. Batch math, only where the data stays in C++: there is no gain for Lua tables
 4. Workshop and bytecode
@@ -37,3 +37,39 @@
 - Sounds that are not decoded as a whole: long music, radio, voice chat
 - Doppler
 - Postgres, MySQL, Redis
+
+## Physics
+
+Decided with the owner on 2026-12-30:
+
+- The physics engine does as much as possible: pushing, riding, sweeps, holes, portals. Lua says what should happen and reads places.
+- The server simulates the whole map, but only where something moves. Ground without anything awake near it is unloaded, shapes and meshes.
+- Clients simulate only what is around them, by the chunks or leafs of the level.
+- Only for scenes of Dreamwork. Props, the physgun and vehicles of the game do not touch it.
+- No WebAssembly version for now. Servers without `lucid` keep the physics of today, without new features.
+
+Steps:
+
+- [x] Benchmark against the physics of the engine
+- [ ] Core: worlds, shapes, bodies, rays and sweeps, limits, fuzzer
+- [ ] Scenes of Dreamwork on it: ground of levels, displacements, props, holes, edits, loading and unloading by chunks
+- [ ] Lifts and doors with crates, stacks and a player, rising ground that pushes
+- [ ] Portals: `PhysicsSystem::SetSimCollideBodyVsBody` replaces the collision of two bodies, so a wall can be open only inside of the frame. Stacks across a portal first, they are the hard case
+- [ ] Clients simulate around the player
+- [ ] Joints, ragdolls, vehicles, floating
+
+Benchmark, boxes of 40 units on a flat floor, one thread, Ryzen 5900X, `dw-tests/gmod/lucid/bench_physics.lua` ( mean of the first 200 ticks ):
+
+| | Engine | Jolt |
+|---|---|---|
+| 100 in a pile | 0.23 ms | 0.04 ms |
+| 500 in a pile | 218 ms ( 70 ticks, stopped ) | 2.1 ms |
+| 2000 in a pile | not tried, the watchdog would end the server | 8.1 ms, 4.5 ms with 3 more threads |
+| 100 in towers of 10 | 1.0 ms, towers fall | 0.10 ms, towers stand |
+| 500 in towers of 10 | 14 ms, later 640 ms, towers fall | 0.26 ms, towers stand |
+| 2000 side by side | 2.3 ms | 0.44 ms |
+
+- The deterministic build gives the same bits on Linux and Windows ( Wine ), with SSE 4.2 and AVX2 and with any number of threads. AVX2 gains almost nothing, so SSE 4.2 is enough.
+- Contacts above the limit of a world are dropped and things fall through the floor: the limits have to be high and reported.
+- 2000 boxes in one pile were still awake after 18 s, and one tower of ten in every hundred boxes too. Look at the sleeping rules in the core.
+- Removing a body wakes nobody, holes and edits have to wake what is around them.

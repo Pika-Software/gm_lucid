@@ -1,6 +1,8 @@
 // Experiments behind LUCID_BENCH: how much of the work of a call is only moving values between Lua tables and C++.
+#include "bench_world.hpp"
 #include "lua/bind.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -251,6 +253,61 @@ int encode_samples(lua_State *L) {
     return 1;
 }
 
+std::unique_ptr<BenchWorld> world;
+
+BenchWorld &the_world() {
+    if (!world) throw Fault("no world");
+    return *world;
+}
+
+int physics_open(lua_State *L) {
+    world.reset();
+    world = std::make_unique<BenchWorld>(static_cast<int>(check_integer(L, 1, "threads", 0, 32)));
+    return 0;
+}
+
+int physics_close(lua_State *) {
+    world.reset();
+    return 0;
+}
+
+int physics_box(lua_State *L) {
+    float values[7];
+    for (int i = 0; i < 7; ++i) values[i] = static_cast<float>(check_number(L, i + 1, "a value"));
+    the_world().box(values[0], values[1], values[2], values[3], values[4], values[5], values[6]);
+    return 0;
+}
+
+int physics_optimize(lua_State *) {
+    the_world().optimize();
+    return 0;
+}
+
+// milliseconds, how many are awake, the limits that were too low
+int physics_step(lua_State *L) {
+    const auto start = std::chrono::steady_clock::now();
+    const int errors = the_world().step(static_cast<float>(check_number(L, 1, "seconds")));
+    lua_pushnumber(L, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    lua_pushnumber(L, the_world().awake());
+    lua_pushnumber(L, errors);
+    return 3;
+}
+
+// writes 7 numbers for each body into the table
+int physics_read(lua_State *L) {
+    int index = 0;
+    float place[7];
+    for (std::size_t i = 0; i < the_world().size(); ++i) {
+        world->read(i, place);
+        for (const float value : place) {
+            lua_pushnumber(L, value);
+            lua_rawseti(L, 1, ++index);
+        }
+    }
+    lua_pushnumber(L, index);
+    return 1;
+}
+
 }  // namespace
 
 void push_bench(lua_State *L) {
@@ -262,6 +319,12 @@ void push_bench(lua_State *L) {
     set_function<normals_kept>(L, "normalsKept", nullptr);
     set_function<decode_samples>(L, "decodeSamples", nullptr);
     set_function<encode_samples>(L, "encodeSamples", nullptr);
+    set_function<physics_open>(L, "physicsOpen", nullptr);
+    set_function<physics_close>(L, "physicsClose", nullptr);
+    set_function<physics_box>(L, "physicsBox", nullptr);
+    set_function<physics_optimize>(L, "physicsOptimize", nullptr);
+    set_function<physics_step>(L, "physicsStep", nullptr);
+    set_function<physics_read>(L, "physicsRead", nullptr);
 }
 
 }  // namespace lucid

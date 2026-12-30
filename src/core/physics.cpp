@@ -1,0 +1,1151 @@
+// Jolt has no RTTI, so this file is built without it too.
+#include "physics.hpp"
+
+#include <Jolt/Jolt.h>
+
+#include <Jolt/Core/Factory.h>
+#include <Jolt/Core/JobSystemSingleThreaded.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Core/UnorderedSet.h>
+#include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Body/BodyFilter.h>
+#include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Body/MassProperties.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
+#include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
+#include <Jolt/Physics/Collision/GroupFilter.h>
+#include <Jolt/Physics/Collision/PhysicsMaterial.h>
+#include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/RegisterTypes.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <tuple>
+#include <utility>
+
+namespace lucid::physics {
+
+namespace {
+
+constexpr float kMeter = 39.3700787f;    // units
+constexpr float kFar = 4.0e6f;           // units, about 100 km: a body that gets there is lost
+constexpr float kMostSpeed = 500;        // meters per second, more is not possible for Jolt
+constexpr float kMostForce = 1e12f;
+constexpr float kMostChange = 1e7f;      // of a speed or a spin in one second, more overflows
+constexpr std::size_t kMostContacts = 65536;  // in one step that are told
+constexpr std::int32_t kMostCorners = 1024;   // of one piece, inner ones too
+constexpr std::size_t kMostSurfaces = 32;     // of a mesh
+
+JPH::Vec3 meters(const Vector &v) { return JPH::Vec3(v.x, v.y, v.z) / kMeter; }
+JPH::Vec3 plain(const Vector &v) { return {v.x, v.y, v.z}; }
+Vector units(JPH::Vec3Arg v) { return {v.GetX() * kMeter, v.GetY() * kMeter, v.GetZ() * kMeter}; }
+Vector plain(JPH::Vec3Arg v) { return {v.GetX(), v.GetY(), v.GetZ()}; }
+JPH::Quat quat(const Rotation &r) { return JPH::Quat(r.x, r.y, r.z, r.w).Normalized(); }
+Rotation rotation_of(JPH::QuatArg q) { return {q.GetX(), q.GetY(), q.GetZ(), q.GetW()}; }
+
+// Once for the process and before anything of Jolt exists. Never undone: another state can still use it.
+bool prepare() {
+    static const bool ready = [] {
+        JPH::RegisterDefaultAllocator();
+#if defined(JPH_ENABLE_ASSERTS)
+        JPH::AssertFailed = [](const char *expression, const char *message, const char *file, JPH::uint line) {
+            // two that doubt shapes that are nearly flat: make_piece() and set_mass() look at what came out. The last one is Step::overflow
+            if (std::strstr(file, "ConvexHullBuilder") != nullptr || std::strstr(file, "EigenValueSymmetric") != nullptr || std::strstr(expression, "EPhysicsUpdateError") != nullptr) return false;
+            std::fprintf(stderr, "%s:%u: ( %s ) %s\n", file, line, expression, message == nullptr ? "" : message);
+            return true;  // stops here
+        };
+#endif
+        JPH::Factory::sInstance = new JPH::Factory();
+        JPH::RegisterTypes();
+        return true;
+    }();
+    return ready;
+}
+
+class Surface final : public JPH::PhysicsMaterial {
+public:
+    explicit Surface(const Material &material) : values(material) {}
+    const Material values;
+};
+
+const Material &surface_of(const JPH::Body &body, const JPH::SubShapeID &part) {
+    // every shape is made by build(), so there are no other materials
+    return static_cast<const Surface *>(body.GetShape()->GetMaterial(part))->values;
+}
+
+float combine_friction(const JPH::Body &a, const JPH::SubShapeID &part_a, const JPH::Body &b, const JPH::SubShapeID &part_b) {
+    return surface_of(a, part_a).friction * surface_of(b, part_b).friction * a.GetFriction() * b.GetFriction();
+}
+
+float combine_elasticity(const JPH::Body &a, const JPH::SubShapeID &part_a, const JPH::Body &b, const JPH::SubShapeID &part_b) {
+    return std::min(surface_of(a, part_a).elasticity * surface_of(b, part_b).elasticity * a.GetRestitution() * b.GetRestitution(), 1.0f);
+}
+
+class Groups final : public JPH::GroupFilter {
+public:
+    bool CanCollide(const JPH::CollisionGroup &a, const JPH::CollisionGroup &b) const override { return a.GetGroupID() != b.GetGroupID(); }
+};
+
+// Every different combination of what a body is and collides with gets a number, which is its layer for Jolt.
+class Layers final : public JPH::BroadPhaseLayerInterface, public JPH::ObjectVsBroadPhaseLayerFilter, public JPH::ObjectLayerPairFilter {
+public:
+    struct Entry {
+        bool moves;
+        std::uint32_t layers, mask;
+        auto tie() const { return std::tie(moves, layers, mask); }
+        bool operator<(const Entry &other) const { return tie() < other.tie(); }
+    };
+
+    std::optional<JPH::ObjectLayer> find(const Entry &entry) {
+        const auto known = numbers_.find(entry);
+        if (known != numbers_.end()) return known->second;
+        if (entries_.size() >= 65535) return std::nullopt;
+        const auto number = static_cast<JPH::ObjectLayer>(entries_.size());
+        entries_.push_back(entry);
+        numbers_.emplace(entry, number);
+        return number;
+    }
+    const Entry &entry(JPH::ObjectLayer layer) const { return entries_[layer]; }
+
+    JPH::uint GetNumBroadPhaseLayers() const override { return 2; }
+    JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer layer) const override { return JPH::BroadPhaseLayer(entries_[layer].moves ? 1 : 0); }
+    bool ShouldCollide(JPH::ObjectLayer layer, JPH::BroadPhaseLayer other) const override {
+        return entries_[layer].moves || other == JPH::BroadPhaseLayer(1);
+    }
+    bool ShouldCollide(JPH::ObjectLayer a, JPH::ObjectLayer b) const override {
+        const Entry &first = entries_[a], &second = entries_[b];
+        return (first.moves || second.moves) && (first.layers & second.mask) != 0 && (second.layers & first.mask) != 0;
+    }
+
+private:
+    std::vector<Entry> entries_;
+    std::map<Entry, JPH::ObjectLayer> numbers_;
+};
+
+// The memory that a step needs and gives back. Grows to what the largest step so far needed.
+class Scratch final : public JPH::TempAllocator {
+public:
+    Scratch() { resize(4u << 20); }
+    ~Scratch() override { JPH::AlignedFree(base_); }
+
+    void *Allocate(JPH::uint size) override {
+        if (size == 0) return nullptr;
+        const std::size_t whole = (static_cast<std::size_t>(size) + 15) & ~std::size_t{15};
+        used_ += whole;
+        peak_ = std::max(peak_, used_);
+        if (whole <= size_ - top_) {
+            void *address = base_ + top_;
+            top_ += whole;
+            return address;
+        }
+        return JPH::AlignedAllocate(whole, 16);
+    }
+
+    void Free(void *address, JPH::uint size) override {
+        if (address == nullptr) return;
+        const std::size_t whole = (static_cast<std::size_t>(size) + 15) & ~std::size_t{15};
+        used_ -= whole;
+        auto *bytes = static_cast<std::uint8_t *>(address);
+        if (bytes >= base_ && bytes < base_ + size_) {
+            top_ -= whole;  // the last one is always freed first
+        } else {
+            JPH::AlignedFree(address);
+        }
+    }
+
+    // between two steps
+    void settle() {
+        if (peak_ > size_) resize(peak_ + peak_ / 4);
+    }
+
+private:
+    void resize(std::size_t size) {
+        if (base_ != nullptr) JPH::AlignedFree(base_);
+        base_ = static_cast<std::uint8_t *>(JPH::AlignedAllocate(size, 16));
+        size_ = base_ == nullptr ? 0 : size;
+    }
+
+    std::uint8_t *base_ = nullptr;
+    std::size_t size_ = 0, top_ = 0, used_ = 0, peak_ = 0;
+};
+
+// Collects who came together. Called by all threads of a step.
+class Listener final : public JPH::ContactListener {
+public:
+    void OnContactAdded(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &manifold, JPH::ContactSettings &) override {
+        const JPH::RVec3 position = manifold.GetWorldSpaceContactPointOn1(0);
+        const float approach = (a.GetPointVelocity(position) - b.GetPointVelocity(position)).Dot(manifold.mWorldSpaceNormal);
+        if (!(approach > hit_speed)) return;
+        Contact contact;
+        contact.first = a.GetID().GetIndexAndSequenceNumber() + 1;
+        contact.second = b.GetID().GetIndexAndSequenceNumber() + 1;
+        contact.position = units(JPH::Vec3(position));
+        contact.normal = plain(-manifold.mWorldSpaceNormal);
+        contact.speed = approach * kMeter;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (contacts.size() < kMostContacts) contacts.push_back(contact);
+    }
+
+    // The threads find them in any order: the hardest one of each pair, sorted.
+    void settle() {
+        const auto key = [](const Contact &c) { return std::make_tuple(c.first, c.second, -c.speed, c.position.x, c.position.y, c.position.z); };
+        std::sort(contacts.begin(), contacts.end(), [&](const Contact &a, const Contact &b) { return key(a) < key(b); });
+        contacts.erase(std::unique(contacts.begin(), contacts.end(), [](const Contact &a, const Contact &b) { return a.first == b.first && a.second == b.second; }), contacts.end());
+    }
+
+    std::vector<Contact> contacts;
+    float hit_speed = 30 / kMeter;
+
+private:
+    std::mutex mutex_;
+};
+
+class Chosen final : public JPH::BodyFilter {
+public:
+    explicit Chosen(const Filter &filter) : filter_(filter) {}
+    bool ShouldCollide(const JPH::BodyID &body) const override {
+        const Id id = body.GetIndexAndSequenceNumber() + 1;
+        return std::find(filter_.ignored.begin(), filter_.ignored.end(), id) == filter_.ignored.end();
+    }
+    bool ShouldCollideLocked(const JPH::Body &body) const override { return (static_cast<std::uint32_t>(body.GetUserData()) & filter_.mask) != 0; }
+
+private:
+    const Filter &filter_;
+};
+
+// How much smaller a shape is made for queries. Where two only touch, Jolt can not tell the side: with this they are 0.004 units
+// apart, a box can be moved along the floor that it stands on.
+float shrink_of(const JPH::Shape &shape) { return std::min(1e-4f / std::max(shape.GetInnerRadius(), 1e-5f), 0.02f); }
+
+// What pushes a body in every step.
+struct Drive {
+    std::optional<JPH::Vec3> gravity{};
+    JPH::Vec3 force = JPH::Vec3::sZero(), torque = JPH::Vec3::sZero();  // for one step
+    bool pushed = false;
+
+    bool pulled = false;
+    JPH::Vec3 goal = JPH::Vec3::sZero();
+    std::optional<JPH::Quat> goal_rotation{};
+    float max_speed = 0, max_spin = 0, max_force = 0;
+
+    bool carried = false, arrived = false;
+    float time = 0;
+
+    bool empty() const { return !gravity && !pushed && !pulled && !carried; }
+};
+
+// So fast that it can still stop there with this acceleration.
+float approach_speed(float distance, float most, float acceleration, float time) {
+    // a part of the force is left for corrections
+    return std::min({distance / time, most, std::sqrt(1.6f * acceleration * distance)});
+}
+
+void limit(JPH::Vec3 &vector, float most) {
+    // the square of its length has to fit too
+    if (const float part = vector.Abs().ReduceMax(); part > 1e15f) vector *= 1e15f / part;
+    const float length = vector.Length();
+    if (length > most) vector *= most / length * 0.999999f;  // Jolt does not want it to be longer by rounding
+}
+
+// The speeds the body needs to get to its place. They only depend on speeds, not on how hard the solver pushes.
+void pull_body(JPH::Body &body, const Drive &drive, JPH::Vec3Arg gravity, float time) {
+    const float mass = 1 / body.GetMotionProperties()->GetInverseMass();
+    const float acceleration = drive.max_force > 0 ? drive.max_force / mass : 1e9f;
+    const float spare = std::max(acceleration - gravity.Length(), 1 / kMeter);
+
+    const JPH::Quat rotation = body.GetRotation();
+    const JPH::Vec3 way = drive.goal + drive.goal_rotation.value_or(rotation) * body.GetShape()->GetCenterOfMass() - JPH::Vec3(body.GetCenterOfMassPosition());
+    const float distance = way.Length();
+    const JPH::Vec3 velocity = body.GetLinearVelocity();
+    JPH::Vec3 change = (distance > 0 ? way * (approach_speed(distance, drive.max_speed, spare, time) / distance) : JPH::Vec3::sZero()) - velocity;
+    change -= gravity * time;  // the step adds it
+    limit(change, acceleration * time);
+    body.SetLinearVelocityClamped(velocity + change);
+
+    float angle = 0;  // ATan2 of Jolt: the one of the system is not the same everywhere
+    if (drive.goal_rotation) {
+        JPH::Quat turn = *drive.goal_rotation * rotation.Conjugated();
+        if (turn.GetW() < 0) turn = -turn;
+        const JPH::Vec3 axis = turn.GetXYZ();
+        const float sine = axis.Length();
+        angle = 2 * JPH::ATan2(sine, turn.GetW());
+        const float turn_acceleration = acceleration / std::max(body.GetShape()->GetLocalBounds().GetExtent().Length(), 1 / kMeter);
+        const JPH::Vec3 spin = body.GetAngularVelocity();
+        JPH::Vec3 turn_change = (sine > 1e-6f ? axis * (approach_speed(angle, drive.max_spin, turn_acceleration, time) / sine) : JPH::Vec3::sZero()) - spin;
+        limit(turn_change, turn_acceleration * time);
+        body.SetAngularVelocityClamped(spin + turn_change);
+    }
+    // at its place it may sleep, stuck behind something it may not
+    if (distance > 0.5f / kMeter || angle > 0.01f) body.ResetSleepTimer();
+}
+
+// The mass and how hard it is to turn. Jolt would divide by zero for a needle and take a ball of a meter for something small.
+void set_mass(JPH::Body &body, float mass) {
+    JPH::MassProperties properties = body.GetShape()->GetMassProperties();
+    mass = std::clamp(mass > 0 ? mass : properties.mMass, 0.01f, 1e7f);
+    properties.ScaleToMass(mass);
+    const float size = std::max(body.GetShape()->GetLocalBounds().GetExtent().Length(), 0.001f);
+    JPH::Mat44 turn = JPH::Mat44::sIdentity();
+    JPH::Vec3 inertia = JPH::Vec3::sZero();
+    // `false` also for NaN
+    if (!properties.DecomposePrincipalMomentsOfInertia(turn, inertia) || !(inertia.ReduceMax() > 1e-6f * mass * size * size) || !(inertia.ReduceMax() < 1e30f)) {
+        turn = JPH::Mat44::sIdentity();
+        inertia = JPH::Vec3::sReplicate(0.4f * mass * size * size);
+    }
+    inertia = JPH::Vec3::sMax(inertia, JPH::Vec3::sReplicate(inertia.ReduceMax() * 1e-3f));
+    body.GetMotionProperties()->SetInverseMass(1 / mass);
+    body.GetMotionProperties()->SetInverseInertia(inertia.Reciprocal(), turn.GetQuaternion().Normalized());
+}
+
+bool in_range(float value, float most) { return value >= -most && value <= most; }  // false for NaN
+
+}  // namespace
+
+bool is_usable(const Vector &v) { return in_range(v.x, kFar) && in_range(v.y, kFar) && in_range(v.z, kFar); }
+
+bool is_strength(const Vector &v) { return in_range(v.x, kMostForce) && in_range(v.y, kMostForce) && in_range(v.z, kMostForce); }
+
+bool is_usable(const Rotation &r) {
+    const float square = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+    return square > 1e-6f && square < 1e6f;
+}
+
+// --- shapes
+
+struct Shape::Data {
+    JPH::ShapeRefC shape;
+    std::size_t size = 0;
+    bool mesh = false;
+};
+
+Shape::Shape(std::unique_ptr<Data> data) : data_(std::move(data)) {}
+Shape::~Shape() = default;
+std::size_t Shape::size() const { return data_->size; }
+float Shape::volume() const { return data_->shape->GetVolume() * kMeter * kMeter * kMeter; }
+float Shape::radius() const { return data_->shape->GetLocalBounds().GetExtent().Length() * kMeter; }
+bool Shape::solid() const { return !data_->mesh; }
+
+namespace {
+
+struct ShapeFault {
+    std::string text;
+};
+
+JPH::ShapeRefC take(const JPH::Shape::ShapeResult &result) {
+    if (result.HasError()) throw ShapeFault{result.GetError().c_str()};
+    return result.Get();
+}
+
+JPH::ShapeRefC moved_shape(JPH::Vec3Arg position, JPH::QuatArg rotation, const JPH::ShapeRefC &shape) {
+    if (position == JPH::Vec3::sZero() && rotation == JPH::Quat::sIdentity()) return shape;
+    return take(JPH::RotatedTranslatedShapeSettings(position, rotation, shape).Create());
+}
+
+// Not more than a quarter of the thinnest side is rounded.
+JPH::Ref<JPH::BoxShape> make_box(JPH::Vec3Arg half, const JPH::PhysicsMaterial *surface) {
+    if (!(half.ReduceMin() >= 0.0005f)) throw ShapeFault{"a box is too thin"};
+    return new JPH::BoxShape(half, std::min(JPH::cDefaultConvexRadius, half.ReduceMin() * 0.25f), surface);
+}
+
+// A box that is not turned is much faster than a hull with 8 corners.
+bool is_box(const JPH::Array<JPH::Vec3> &points, JPH::Vec3Arg low, JPH::Vec3Arg high) {
+    if (points.size() != 8) return false;
+    unsigned seen = 0;
+    for (const JPH::Vec3 &point : points) {
+        unsigned corner = 0;
+        for (unsigned axis = 0; axis < 3; ++axis) {
+            if (point[axis] == high[axis]) corner |= 1u << axis;
+            else if (point[axis] != low[axis]) return false;
+        }
+        seen |= 1u << corner;
+    }
+    return seen == 255;
+}
+
+JPH::ShapeRefC make_piece(const JPH::Array<JPH::Vec3> &points, const JPH::RefConst<Surface> &surface, std::uint64_t number) {
+    JPH::Vec3 low = points[0], high = points[0];
+    for (const JPH::Vec3 &point : points) {
+        low = JPH::Vec3::sMin(low, point);
+        high = JPH::Vec3::sMax(high, point);
+    }
+    if (is_box(points, low, high)) {
+        const JPH::Ref<JPH::BoxShape> box = make_box((high - low) * 0.5f, surface);
+        box->SetDensity(surface->values.density);
+        box->SetUserData(number);
+        return moved_shape((low + high) * 0.5f, JPH::Quat::sIdentity(), box.GetPtr());
+    }
+    // it is made around the first corners, far ones lose precision
+    JPH::ConvexHullShapeSettings settings(points, JPH::cDefaultConvexRadius, surface);
+    settings.mUserData = number;
+    settings.SetDensity(surface->values.density);
+    const JPH::ShapeRefC hull = take(settings.Create());
+    if (!(hull->GetVolume() > 1e-9f)) throw ShapeFault{"a piece is flat"};
+    for (const JPH::Plane &plane : static_cast<const JPH::ConvexHullShape *>(hull.GetPtr())->GetPlanes()) {
+        if (!plane.GetNormal().IsNormalized(1e-3f) || !std::isfinite(plane.GetConstant())) throw ShapeFault{"a piece is nearly flat"};
+    }
+    if (!(hull->GetInnerRadius() > 1e-5f)) throw ShapeFault{"a piece is nearly flat"};
+    return hull;
+}
+
+JPH::ShapeRefC make(const ShapeJob &job) {
+    if (job.materials.empty()) throw ShapeFault{"a shape needs a material"};
+    std::vector<JPH::RefConst<Surface>> surfaces;
+    for (const Material &material : job.materials) {
+        if (!(material.friction >= 0 && material.friction <= 100 && material.elasticity >= 0 && material.elasticity <= 100 && material.density >= 0.01f && material.density <= 1e6f)) {
+            throw ShapeFault{"a material has impossible values"};
+        }
+        surfaces.emplace_back(new Surface(material));
+    }
+    const auto surface = [&](std::size_t part) -> std::size_t {
+        if (job.surfaces.empty()) return 0;
+        const std::int32_t number = job.surfaces[part];
+        if (number < 0 || static_cast<std::size_t>(number) >= surfaces.size()) throw ShapeFault{"unknown material"};
+        return static_cast<std::size_t>(number);
+    };
+
+    if (job.kind == ShapeJob::Kind::Sphere || job.kind == ShapeJob::Kind::Capsule) {
+        const float radius = job.radius / kMeter;
+        if (!(radius >= 0.0005f && radius <= 10000)) throw ShapeFault{"the radius is not possible"};
+        const float straight = job.kind == ShapeJob::Kind::Capsule ? job.height / kMeter / 2 - radius : 0;
+        if (!(straight >= 0 && straight <= 10000)) throw ShapeFault{"the height has to be at least two times the radius"};
+        if (straight < 0.0005f) {
+            const JPH::Ref<JPH::SphereShape> sphere = new JPH::SphereShape(radius, surfaces[0]);
+            sphere->SetDensity(job.materials[0].density);
+            return sphere.GetPtr();
+        }
+        const JPH::Ref<JPH::CapsuleShape> capsule = new JPH::CapsuleShape(straight, radius, surfaces[0]);
+        capsule->SetDensity(job.materials[0].density);
+        return moved_shape(JPH::Vec3::sZero(), JPH::Quat::sRotation(JPH::Vec3::sAxisX(), JPH::JPH_PI / 2), capsule.GetPtr());
+    }
+
+    if (job.points.empty() || job.points.size() % 3 != 0) throw ShapeFault{"a corner needs three numbers"};
+    for (const float value : job.points) {
+        if (!in_range(value, kFar)) throw ShapeFault{"a corner is not usable"};
+    }
+    const std::size_t corners = job.points.size() / 3;
+    const auto corner = [&](std::size_t i) { return JPH::Vec3(job.points[i * 3], job.points[i * 3 + 1], job.points[i * 3 + 2]) / kMeter; };
+
+    if (job.kind == ShapeJob::Kind::Mesh) {
+        if (job.triangles.empty() || job.triangles.size() % 3 != 0) throw ShapeFault{"a triangle needs three corners"};
+        const std::size_t count = job.triangles.size() / 3;
+        if (!job.surfaces.empty() && job.surfaces.size() != count) throw ShapeFault{"every triangle needs a material"};
+        if (surfaces.size() > kMostSurfaces) throw ShapeFault{"a mesh can have 32 materials"};
+        JPH::VertexList vertices;
+        vertices.reserve(corners);
+        for (std::size_t i = 0; i < corners; ++i) {
+            JPH::Float3 vertex;
+            corner(i).StoreFloat3(&vertex);
+            vertices.push_back(vertex);
+        }
+        JPH::IndexedTriangleList triangles;
+        triangles.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            std::array<std::uint32_t, 3> index{};
+            for (std::size_t k = 0; k < 3; ++k) {
+                const std::int32_t value = job.triangles[i * 3 + k];
+                if (value < 0 || static_cast<std::size_t>(value) >= corners) throw ShapeFault{"a triangle has an unknown corner"};
+                index[k] = static_cast<std::uint32_t>(value);
+            }
+            triangles.push_back(JPH::IndexedTriangle(index[0], index[1], index[2], static_cast<std::uint32_t>(surface(i)), static_cast<std::uint32_t>(i)));
+        }
+        JPH::PhysicsMaterialList list;
+        for (const auto &entry : surfaces) list.push_back(entry.GetPtr());
+        JPH::MeshShapeSettings settings(std::move(vertices), std::move(triangles), std::move(list));
+        settings.mPerTriangleUserData = true;
+        return take(settings.Create());
+    }
+
+    if (job.counts.empty()) throw ShapeFault{"a shape needs a piece"};
+    if (!job.surfaces.empty() && job.surfaces.size() != job.counts.size()) throw ShapeFault{"every piece needs a material"};
+    std::vector<JPH::ShapeRefC> pieces;
+    std::size_t at = 0;
+    JPH::Array<JPH::Vec3> points;
+    for (std::size_t piece = 0; piece < job.counts.size(); ++piece) {
+        const std::int32_t count = job.counts[piece];
+        if (count < 4 || count > kMostCorners) throw ShapeFault{"a piece needs 4 to 1024 corners"};
+        if (static_cast<std::size_t>(count) > corners - at) throw ShapeFault{"a piece has too few corners"};
+        points.clear();
+        for (std::int32_t i = 0; i < count; ++i) points.push_back(corner(at++));
+        pieces.push_back(make_piece(points, surfaces[surface(piece)], piece));
+    }
+    if (at != corners) throw ShapeFault{"corners without a piece"};
+    if (pieces.size() == 1) return pieces[0];
+    JPH::StaticCompoundShapeSettings settings;
+    for (const JPH::ShapeRefC &piece : pieces) settings.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), piece);
+    return take(settings.Create());
+}
+
+}  // namespace
+
+Built build(const ShapeJob &job) noexcept {
+    try {
+        prepare();
+        auto data = std::make_unique<Shape::Data>();
+        data->shape = make(job);
+        data->mesh = job.kind == ShapeJob::Kind::Mesh;
+        JPH::Shape::VisitedShapes visited;
+        data->size = data->shape->GetStatsRecursive(visited).mSizeBytes;
+        return {std::make_shared<const Shape>(std::move(data)), {}};
+    } catch (const ShapeFault &fault) {
+        return {nullptr, fault.text};
+    } catch (const std::exception &fault) {
+        return {nullptr, fault.what()};
+    }
+}
+
+std::optional<Property> find_property(std::string_view name) {
+    static constexpr std::pair<std::string_view, Property> kNames[] = {
+        {"mass", Property::Mass},         {"friction", Property::Friction}, {"elasticity", Property::Elasticity}, {"damping", Property::Damping}, {"turn_damping", Property::TurnDamping},
+        {"max_speed", Property::MaxSpeed}, {"max_spin", Property::MaxSpin},  {"contents", Property::Contents},     {"group", Property::Group},     {"fast", Property::Fast},
+        {"frozen", Property::Frozen},
+    };
+    for (const auto &[text, property] : kNames) {
+        if (text == name) return property;
+    }
+    return std::nullopt;
+}
+
+std::optional<Tuning> find_tuning(std::string_view name) {
+    static constexpr std::pair<std::string_view, Tuning> kNames[] = {
+        {"gravity_x", Tuning::GravityX},     {"gravity_y", Tuning::GravityY}, {"gravity_z", Tuning::GravityZ},   {"sleep_speed", Tuning::SleepSpeed},
+        {"sleep_time", Tuning::SleepTime},   {"hit_speed", Tuning::HitSpeed}, {"iterations", Tuning::Iterations},
+    };
+    for (const auto &[text, tuning] : kNames) {
+        if (text == name) return tuning;
+    }
+    return std::nullopt;
+}
+
+// --- worlds
+
+struct Engine::Shared {
+    explicit Shared(int count) : threads(count) {}
+
+    // Few bodies are done before other threads wake up.
+    JPH::JobSystem &jobs(std::uint32_t awake) {
+        if (threads <= 0 || awake < 64) {
+            if (alone == nullptr) alone = std::make_unique<JPH::JobSystemSingleThreaded>(JPH::cMaxPhysicsJobs);
+            return *alone;
+        }
+        if (pool == nullptr) pool = std::make_unique<JPH::JobSystemThreadPool>(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, threads);
+        return *pool;
+    }
+
+    int threads;
+    bool ready = prepare();
+    Scratch scratch;
+    std::unique_ptr<JPH::JobSystemSingleThreaded> alone;
+    std::unique_ptr<JPH::JobSystemThreadPool> pool;
+};
+
+struct World::Inner {
+    Inner(Engine::Shared &engine, const WorldSettings &settings) : shared(engine) {
+        const JPH::uint most = std::clamp<JPH::uint>(settings.bodies, 1, 65536);
+        system.Init(most, 0, std::max<JPH::uint>(most * 8, 4096), std::max<JPH::uint>(most * 4, 4096), layers, layers, layers);
+        system.SetGravity(meters(settings.gravity));
+        system.SetCombineFriction(combine_friction);
+        system.SetCombineRestitution(combine_elasticity);
+        system.SetContactListener(&listener);
+        JPH::PhysicsSettings tuned;
+        tuned.mPointVelocitySleepThreshold = 2 / kMeter;  // with the 1.2 of Jolt some towers never rest
+        system.SetPhysicsSettings(tuned);
+    }
+
+    ~Inner() {
+        JPH::BodyIDVector all;
+        system.GetBodies(all);
+        if (all.empty()) return;
+        system.GetBodyInterfaceNoLock().RemoveBodies(all.data(), static_cast<int>(all.size()));
+        system.GetBodyInterfaceNoLock().DestroyBodies(all.data(), static_cast<int>(all.size()));
+    }
+
+    JPH::BodyInterface &bodies() { return system.GetBodyInterfaceNoLock(); }
+
+    JPH::Body *find(Id id) const {
+        if (id == 0 || ((id - 1) & JPH::BodyID::cBroadPhaseBit) != 0) return nullptr;
+        return system.GetBodyLockInterfaceNoLock().TryGetBody(JPH::BodyID(id - 1));
+    }
+    JPH::Body *find_dynamic(Id id) const {
+        JPH::Body *body = find(id);
+        return body != nullptr && body->IsDynamic() ? body : nullptr;
+    }
+    // also a frozen one
+    static bool is_frozen(const JPH::Body &body) { return body.IsStatic() && body.GetMotionPropertiesUnchecked() != nullptr; }
+
+    void wake_around(const JPH::AABox &box) {
+        JPH::AABox near = box;
+        near.ExpandBy(JPH::Vec3::sReplicate(0.05f));
+        bodies().ActivateBodiesInAABox(near, JPH::SpecifiedBroadPhaseLayerFilter(JPH::BroadPhaseLayer(1)), {});
+    }
+
+    void forget_drive(Id id) {
+        const auto found = drives.find(id);
+        if (found != drives.end() && found->second.empty()) drives.erase(found);
+    }
+
+    void hold(const JPH::BodyID &id, ShapePtr shape) {
+        if (shapes.size() <= id.GetIndex()) shapes.resize(id.GetIndex() + 1);
+        shapes[id.GetIndex()] = std::move(shape);
+    }
+
+    void destroy(JPH::BodyID id) {  // a copy: the one of the body goes with it
+        bodies().RemoveBody(id);
+        bodies().DestroyBody(id);
+        shapes[id.GetIndex()] = nullptr;
+    }
+
+    void remove(JPH::Body &body) {
+        const JPH::BodyID id = body.GetID();
+        const JPH::AABox box = body.GetWorldSpaceBounds();
+        drives.erase(id.GetIndexAndSequenceNumber() + 1);
+        destroy(id);
+        wake_around(box);
+    }
+
+    JPH::Vec3 gravity_of(const JPH::Body &body, const Drive &drive) const {
+        return drive.gravity.value_or(system.GetGravity() * body.GetMotionProperties()->GetGravityFactor());
+    }
+
+    // before a step
+    void drive(float time) {
+        for (auto entry = drives.begin(); entry != drives.end();) {
+            Drive &drive = entry->second;
+            JPH::Body *body = find(entry->first);
+            if (body == nullptr) {
+                entry = drives.erase(entry);
+                continue;
+            }
+            const JPH::BodyID id = body->GetID();
+            if (drive.carried && body->IsKinematic()) {
+                if (drive.arrived) {
+                    // else it would go on with this speed
+                    bodies().SetLinearAndAngularVelocity(id, JPH::Vec3::sZero(), JPH::Vec3::sZero());
+                    drive.carried = false;
+                } else {
+                    bodies().MoveKinematic(id, drive.goal, *drive.goal_rotation, std::max(drive.time, time));
+                    drive.time -= time;
+                    drive.arrived = drive.time < time * 0.001f;
+                }
+            } else if (body->IsDynamic() && body->IsActive()) {
+                if (drive.pulled) pull_body(*body, drive, gravity_of(*body, drive), time);
+                if (drive.gravity) body->AddForce(*drive.gravity / body->GetMotionProperties()->GetInverseMass());
+                if (drive.pushed) push(*body, drive.force, drive.torque, time);
+            }
+            ++entry;
+        }
+    }
+
+    // The speeds are changed here: with forces, a strong one for something small overflows in Jolt.
+    static void push(JPH::Body &body, JPH::Vec3Arg force, JPH::Vec3Arg torque, float time) {
+        JPH::Vec3 change = force * body.GetMotionProperties()->GetInverseMass();
+        JPH::Vec3 turn = body.GetMotionProperties()->MultiplyWorldSpaceInverseInertiaByVector(body.GetRotation(), torque);
+        limit(change, kMostChange);
+        limit(turn, kMostChange);
+        body.SetLinearVelocityClamped(body.GetLinearVelocity() + change * time);
+        body.SetAngularVelocityClamped(body.GetAngularVelocity() + turn * time);
+    }
+
+    JPH::Vec3 local_box(const Vector &mins, const Vector &maxs, JPH::Vec3 &center) const {
+        const JPH::Vec3 low = meters(mins), high = meters(maxs);
+        center = (low + high) * 0.5f;
+        return JPH::Vec3::sMax((high - low) * 0.5f, JPH::Vec3::sReplicate(0.0005f));
+    }
+
+    std::optional<Hit> sweep(const JPH::Shape &shape, JPH::RMat44Arg start, JPH::Vec3Arg way, const Filter &filter) const;
+    std::vector<Id> touching(const JPH::Shape &shape, JPH::RMat44Arg place, const Filter &filter) const;
+
+    void describe(Hit &hit, const JPH::BodyID &id, const JPH::SubShapeID &part) const {
+        const JPH::Body *body = system.GetBodyLockInterfaceNoLock().TryGetBody(id);
+        hit.body = id.GetIndexAndSequenceNumber() + 1;
+        hit.material = surface_of(*body, part).id;
+        const JPH::Shape *shape = body->GetShape();
+        hit.part = static_cast<std::int32_t>(shape->GetSubType() == JPH::EShapeSubType::Mesh ? static_cast<const JPH::MeshShape *>(shape)->GetTriangleUserData(part)
+                                                                                             : static_cast<std::uint32_t>(shape->GetSubShapeUserData(part)));
+    }
+
+    Engine::Shared &shared;
+    Layers layers;
+    Listener listener;
+    JPH::Ref<Groups> groups = new Groups;
+    JPH::PhysicsSystem system;
+    std::map<Id, Drive> drives;         // sorted, so the order is always the same
+    std::vector<JPH::BodyID> active, slept;  // after the last step, sorted
+    std::vector<State> lost;
+    std::vector<ShapePtr> shapes;  // by the index of the body: who counts them has to know that they are still in use
+};
+
+Engine::Engine(int threads) : shared_(std::make_unique<Shared>(threads)) {}
+Engine::~Engine() = default;
+
+std::unique_ptr<World> Engine::open(const WorldSettings &settings) {
+    return std::unique_ptr<World>(new World(std::make_unique<World::Inner>(*shared_, settings)));
+}
+
+World::World(std::unique_ptr<Inner> inner) : inner_(std::move(inner)) {}
+World::~World() = default;
+
+std::size_t World::bodies() const { return inner_->system.GetNumBodies(); }
+
+void World::tune(Tuning tuning, double number) {
+    if (!std::isfinite(number)) return;
+    const auto value = static_cast<float>(std::clamp(number, -1e6, 1e6));
+    JPH::PhysicsSettings settings = inner_->system.GetPhysicsSettings();
+    JPH::Vec3 gravity = inner_->system.GetGravity();
+    switch (tuning) {
+    case Tuning::GravityX: gravity.SetX(value / kMeter); break;
+    case Tuning::GravityY: gravity.SetY(value / kMeter); break;
+    case Tuning::GravityZ: gravity.SetZ(value / kMeter); break;
+    case Tuning::SleepSpeed: settings.mPointVelocitySleepThreshold = std::clamp(value / kMeter, 1e-4f, 10.0f); break;
+    case Tuning::SleepTime: settings.mTimeBeforeSleep = std::clamp(value, 0.05f, 60.0f); break;
+    case Tuning::HitSpeed: inner_->listener.hit_speed = std::max(value / kMeter, 0.0f); break;
+    case Tuning::Iterations: settings.mNumVelocitySteps = static_cast<JPH::uint>(std::clamp(value, 2.0f, 50.0f)); break;
+    }
+    inner_->system.SetPhysicsSettings(settings);
+    if (gravity != inner_->system.GetGravity()) {
+        inner_->system.SetGravity(gravity);
+        JPH::BodyIDVector all;
+        inner_->system.GetBodies(all);
+        inner_->bodies().ActivateBodies(all.data(), static_cast<int>(all.size()));
+    }
+}
+
+Id World::add(const BodySettings &settings) {
+    if (settings.shape == nullptr || (settings.kind == Kind::Dynamic && !settings.shape->solid())) return 0;
+    const bool moves = settings.kind != Kind::Static;
+    const auto layer = inner_->layers.find({moves, settings.layers, settings.mask});
+    if (!layer) return 0;
+    const JPH::Shape *shape = settings.shape->data().shape;
+    JPH::BodyCreationSettings body(shape, meters(settings.position), quat(settings.rotation),
+                                   settings.kind == Kind::Static ? JPH::EMotionType::Static : settings.kind == Kind::Kinematic ? JPH::EMotionType::Kinematic : JPH::EMotionType::Dynamic, *layer);
+    body.mUserData = settings.contents;
+    body.mFriction = std::clamp(settings.friction, 0.0f, 100.0f);
+    body.mRestitution = std::clamp(settings.elasticity, 0.0f, 100.0f);
+    if (settings.group != 0) body.mCollisionGroup = JPH::CollisionGroup(inner_->groups, settings.group, 0);
+    if (moves) {
+        if (settings.kind == Kind::Dynamic && !settings.asleep) {
+            body.mLinearVelocity = meters(settings.velocity);
+            body.mAngularVelocity = plain(settings.spin);
+        }
+        body.mLinearDamping = std::clamp(settings.damping, 0.0f, 1000.0f);
+        body.mAngularDamping = std::clamp(settings.turn_damping, 0.0f, 1000.0f);
+        body.mMaxLinearVelocity = std::clamp(settings.max_speed / kMeter, 0.0f, kMostSpeed);
+        body.mMaxAngularVelocity = std::clamp(settings.max_spin, 0.0f, 200.0f);
+        limit(body.mLinearVelocity, body.mMaxLinearVelocity);
+        limit(body.mAngularVelocity, body.mMaxAngularVelocity);
+        const bool dynamic = settings.kind == Kind::Dynamic;
+        // nothing stops a kinematic body, so there is nothing to look for on its way
+        body.mMotionQuality = dynamic && settings.fast ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete;
+        // else crates trip over the borders between two pieces of a floor
+        body.mEnhancedInternalEdgeRemoval = dynamic;
+        // set_mass() follows
+        body.mOverrideMassProperties = JPH::EOverrideMassProperties::MassAndInertiaProvided;
+        body.mMassPropertiesOverride.mMass = 1;
+        body.mMassPropertiesOverride.mInertia = JPH::Mat44::sIdentity();
+    }
+    const bool asleep = !moves || settings.asleep;
+    const JPH::BodyID id = inner_->bodies().CreateAndAddBody(body, asleep ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+    if (id.IsInvalid()) return 0;
+    inner_->hold(id, settings.shape);
+    if (JPH::Body *made = inner_->find(id.GetIndexAndSequenceNumber() + 1); made->IsDynamic()) set_mass(*made, settings.mass);
+    return id.GetIndexAndSequenceNumber() + 1;
+}
+
+bool World::remove(Id id) {
+    JPH::Body *body = inner_->find(id);
+    if (body == nullptr) return false;
+    inner_->remove(*body);
+    return true;
+}
+
+bool World::set(Id id, Property property, double number) {
+    JPH::Body *body = inner_->find(id);
+    if (body == nullptr || !std::isfinite(number)) return false;
+    const auto value = static_cast<float>(std::clamp(number, -1e9, 1e9));
+    const bool can_move = !body->IsStatic();
+    JPH::BodyInterface &bodies = inner_->bodies();
+    const JPH::BodyID body_id = body->GetID();
+    switch (property) {
+    case Property::Friction: body->SetFriction(std::clamp(value, 0.0f, 100.0f)); break;
+    case Property::Elasticity: body->SetRestitution(std::clamp(value, 0.0f, 100.0f)); break;
+    case Property::Contents: body->SetUserData(static_cast<std::uint32_t>(static_cast<std::int64_t>(std::clamp(number, 0.0, 4294967295.0)))); return true;
+    case Property::Group: {
+        const auto group = static_cast<std::uint32_t>(static_cast<std::int64_t>(std::clamp(number, 0.0, 4294967294.0)));
+        body->SetCollisionGroup(group == 0 ? JPH::CollisionGroup() : JPH::CollisionGroup(inner_->groups, group, 0));
+        break;
+    }
+    case Property::Mass:
+        if (!body->IsDynamic()) return false;
+        body->GetMotionProperties()->ScaleToMass(std::clamp(value, 0.01f, 1e7f));
+        break;
+    case Property::Damping:
+        if (!can_move) return false;
+        body->GetMotionProperties()->SetLinearDamping(std::clamp(value, 0.0f, 1000.0f));
+        break;
+    case Property::TurnDamping:
+        if (!can_move) return false;
+        body->GetMotionProperties()->SetAngularDamping(std::clamp(value, 0.0f, 1000.0f));
+        break;
+    case Property::MaxSpeed:
+        if (!can_move) return false;
+        body->GetMotionProperties()->SetMaxLinearVelocity(std::clamp(value / kMeter, 0.0f, kMostSpeed));
+        body->GetMotionProperties()->ClampLinearVelocity();
+        break;
+    case Property::MaxSpin:
+        if (!can_move) return false;
+        body->GetMotionProperties()->SetMaxAngularVelocity(std::clamp(value, 0.0f, 200.0f));
+        body->GetMotionProperties()->ClampAngularVelocity();
+        break;
+    case Property::Fast:
+        if (!body->IsDynamic()) return false;
+        bodies.SetMotionQuality(body_id, value != 0 ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete);
+        break;
+    case Property::Frozen: {
+        const bool frozen = Inner::is_frozen(*body);
+        if (!frozen && !body->IsDynamic()) return false;
+        if (frozen == (value != 0)) return true;
+        Layers::Entry entry = inner_->layers.entry(body->GetObjectLayer());
+        entry.moves = frozen;
+        const auto layer = inner_->layers.find(entry);
+        if (!layer) return false;
+        if (frozen) {
+            bodies.SetMotionType(body_id, JPH::EMotionType::Dynamic, JPH::EActivation::DontActivate);
+            bodies.SetObjectLayer(body_id, *layer);
+            bodies.ActivateBody(body_id);
+        } else {
+            bodies.SetLinearAndAngularVelocity(body_id, JPH::Vec3::sZero(), JPH::Vec3::sZero());
+            bodies.SetMotionType(body_id, JPH::EMotionType::Static, JPH::EActivation::DontActivate);
+            bodies.SetObjectLayer(body_id, *layer);
+        }
+        inner_->wake_around(body->GetWorldSpaceBounds());
+        return true;
+    }
+    }
+    // the values of a contact are kept as long as nothing moves
+    bodies.InvalidateContactCache(body_id);
+    inner_->wake_around(body->GetWorldSpaceBounds());
+    return true;
+}
+
+bool World::set_shape(Id id, ShapePtr shape) {
+    JPH::Body *body = inner_->find(id);
+    if (body == nullptr || shape == nullptr) return false;
+    if (!shape->solid() && (body->IsDynamic() || Inner::is_frozen(*body))) return false;
+    const JPH::AABox before = body->GetWorldSpaceBounds();
+    const float mass = body->IsDynamic() ? 1 / body->GetMotionProperties()->GetInverseMass() : 0;
+    inner_->bodies().SetShape(body->GetID(), shape->data().shape, false, JPH::EActivation::DontActivate);
+    if (mass > 0) set_mass(*body, mass);
+    inner_->hold(body->GetID(), std::move(shape));
+    inner_->wake_around(before);
+    inner_->wake_around(body->GetWorldSpaceBounds());
+    return true;
+}
+
+bool World::place(Id id, const Vector &position, const Rotation &rotation) {
+    JPH::Body *body = inner_->find(id);
+    if (body == nullptr) return false;
+    const JPH::AABox before = body->GetWorldSpaceBounds();
+    const auto drive = inner_->drives.find(id);
+    if (drive != inner_->drives.end() && drive->second.carried) drive->second.arrived = true;
+    inner_->bodies().SetPositionAndRotation(body->GetID(), meters(position), quat(rotation), body->IsStatic() ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+    inner_->wake_around(before);
+    inner_->wake_around(body->GetWorldSpaceBounds());
+    return true;
+}
+
+bool World::carry(Id id, const Vector &position, const Rotation &rotation, float seconds) {
+    JPH::Body *body = inner_->find(id);
+    if (body == nullptr || !body->IsKinematic()) return false;
+    Drive &drive = inner_->drives[id];
+    drive.carried = true;
+    drive.arrived = false;
+    drive.goal = meters(position);
+    drive.goal_rotation = quat(rotation);
+    drive.time = seconds >= 0 && seconds < 86400 ? seconds : 0;
+    return true;
+}
+
+bool World::set_velocity(Id id, const Vector &velocity) {
+    JPH::Body *body = inner_->find_dynamic(id);
+    if (body == nullptr) return false;
+    inner_->bodies().ActivateBody(body->GetID());
+    body->SetLinearVelocityClamped(meters(velocity));
+    return true;
+}
+
+bool World::set_spin(Id id, const Vector &spin) {
+    JPH::Body *body = inner_->find_dynamic(id);
+    if (body == nullptr) return false;
+    inner_->bodies().ActivateBody(body->GetID());
+    body->SetAngularVelocityClamped(plain(spin));
+    return true;
+}
+
+bool World::push(Id id, const Vector &impulse, const std::optional<Vector> &position) {
+    JPH::Body *body = inner_->find_dynamic(id);
+    if (body == nullptr) return false;
+    inner_->bodies().ActivateBody(body->GetID());
+    const JPH::Vec3 whole = meters(impulse);
+    Inner::push(*body, whole, position ? JPH::Vec3(meters(*position) - body->GetCenterOfMassPosition()).Cross(whole) : JPH::Vec3::sZero(), 1);
+    return true;
+}
+
+bool World::force(Id id, const Vector &force, const std::optional<Vector> &position) {
+    JPH::Body *body = inner_->find_dynamic(id);
+    if (body == nullptr) return false;
+    Drive &drive = inner_->drives[id];
+    JPH::Vec3 whole = meters(force);
+    limit(whole, kMostForce);
+    drive.pushed = true;
+    drive.force += whole;
+    if (position) drive.torque += JPH::Vec3(meters(*position) - body->GetCenterOfMassPosition()).Cross(whole);
+    limit(drive.force, kMostForce);
+    limit(drive.torque, kMostForce);
+    inner_->bodies().ActivateBody(body->GetID());
+    return true;
+}
+
+bool World::set_gravity(Id id, const std::optional<Vector> &gravity) {
+    JPH::Body *body = inner_->find_dynamic(id);
+    if (body == nullptr) return false;
+    Drive &drive = inner_->drives[id];
+    drive.gravity = gravity ? std::optional<JPH::Vec3>(meters(*gravity)) : std::nullopt;
+    body->GetMotionProperties()->SetGravityFactor(gravity ? 0.0f : 1.0f);
+    inner_->forget_drive(id);
+    inner_->bodies().ActivateBody(body->GetID());
+    return true;
+}
+
+bool World::pull(Id id, const Target &target) {
+    JPH::Body *body = inner_->find_dynamic(id);
+    if (body == nullptr) return false;
+    Drive &drive = inner_->drives[id];
+    drive.pulled = true;
+    drive.goal = meters(target.position);
+    drive.goal_rotation = target.rotation ? std::optional<JPH::Quat>(quat(*target.rotation)) : std::nullopt;
+    drive.max_speed = std::clamp(target.max_speed / kMeter, 0.0f, kMostSpeed);
+    drive.max_spin = std::clamp(target.max_spin, 0.0f, 200.0f);
+    drive.max_force = std::clamp(target.max_force / kMeter, 0.0f, kMostForce);
+    inner_->bodies().ActivateBody(body->GetID());
+    return true;
+}
+
+bool World::release(Id id) {
+    const auto found = inner_->drives.find(id);
+    if (found == inner_->drives.end() || !found->second.pulled) return false;
+    found->second.pulled = false;
+    inner_->forget_drive(id);
+    // it can be at rest in the air
+    if (JPH::Body *body = inner_->find_dynamic(id)) inner_->bodies().ActivateBody(body->GetID());
+    return true;
+}
+
+bool World::wake(Id id) {
+    JPH::Body *body = inner_->find(id);
+    if (body == nullptr || body->IsStatic()) return false;
+    inner_->bodies().ActivateBody(body->GetID());
+    return true;
+}
+
+bool World::sleep(Id id) {
+    JPH::Body *body = inner_->find_dynamic(id);
+    if (body == nullptr) return false;
+    inner_->bodies().DeactivateBody(body->GetID());
+    return true;
+}
+
+namespace {
+
+State state_of(const JPH::Body &body) {
+    State state;
+    state.body = body.GetID().GetIndexAndSequenceNumber() + 1;
+    state.change = body.IsActive() ? State::Change::Moved : State::Change::Slept;
+    state.position = units(JPH::Vec3(body.GetPosition()));
+    state.rotation = rotation_of(body.GetRotation());
+    state.velocity = units(body.GetLinearVelocity());
+    state.spin = plain(body.GetAngularVelocity());
+    return state;
+}
+
+}  // namespace
+
+std::optional<State> World::find(Id id) const {
+    const JPH::Body *body = inner_->find(id);
+    return body == nullptr ? std::nullopt : std::optional<State>(state_of(*body));
+}
+
+float World::mass(Id id) const {
+    const JPH::Body *body = inner_->find_dynamic(id);
+    return body == nullptr ? 0 : 1 / body->GetMotionProperties()->GetInverseMass();
+}
+
+void World::wake(const Vector &mins, const Vector &maxs) {
+    const JPH::Vec3 a = meters(mins), b = meters(maxs);
+    inner_->wake_around(JPH::AABox(JPH::Vec3::sMin(a, b), JPH::Vec3::sMax(a, b)));
+}
+
+Step World::step(float seconds, int parts) {
+    Inner &inner = *inner_;
+    inner.listener.contacts.clear();
+    inner.lost.clear();
+    Step result;
+    if (!(seconds > 0)) return result;
+    const float time = std::min(seconds, 1.0f) / static_cast<float>(std::max(parts, 1));
+    const std::vector<JPH::BodyID> before = std::move(inner.active);
+    for (int part = 0; part < std::max(parts, 1); ++part) {
+        inner.drive(time);
+        const auto error = inner.system.Update(time, 1, &inner.shared.scratch, &inner.shared.jobs(inner.system.GetNumActiveBodies(JPH::EBodyType::RigidBody)));
+        inner.shared.scratch.settle();
+        if (error != JPH::EPhysicsUpdateError::None) result.overflow = true;
+    }
+    inner.listener.settle();
+    for (auto entry = inner.drives.begin(); entry != inner.drives.end();) {
+        Drive &drive = entry->second;
+        drive.pushed = false;
+        drive.force = drive.torque = JPH::Vec3::sZero();
+        entry = drive.empty() ? inner.drives.erase(entry) : std::next(entry);
+    }
+
+    JPH::BodyIDVector active;
+    inner.system.GetActiveBodies(JPH::EBodyType::RigidBody, active);
+    inner.active.clear();
+    for (const JPH::BodyID &id : active) {
+        JPH::Body *body = inner.system.GetBodyLockInterfaceNoLock().TryGetBody(id);
+        const JPH::Vec3 position(body->GetPosition());
+        const float most = kFar / kMeter;
+        if (in_range(position.GetX(), most) && in_range(position.GetY(), most) && in_range(position.GetZ(), most) && !body->GetRotation().IsNaN()) {
+            inner.active.push_back(id);
+            continue;
+        }
+        State state;
+        state.body = id.GetIndexAndSequenceNumber() + 1;
+        state.change = State::Change::Lost;
+        inner.lost.push_back(state);
+    }
+    for (const State &state : inner.lost) {
+        JPH::Body *body = inner.find(state.body);
+        // the box of such a body can not be trusted
+        inner.drives.erase(state.body);
+        inner.destroy(body->GetID());
+    }
+    std::sort(inner.active.begin(), inner.active.end());
+    inner.slept.clear();
+    std::set_difference(before.begin(), before.end(), inner.active.begin(), inner.active.end(), std::back_inserter(inner.slept));
+    result.awake = static_cast<std::uint32_t>(inner.active.size());
+    return result;
+}
+
+void World::moved(std::vector<State> &out) const {
+    out.clear();
+    for (const auto *list : {&inner_->active, &inner_->slept}) {
+        for (const JPH::BodyID &id : *list) {
+            // Lua can have removed it since the step
+            if (const JPH::Body *body = inner_->system.GetBodyLockInterfaceNoLock().TryGetBody(id)) out.push_back(state_of(*body));
+        }
+    }
+    out.insert(out.end(), inner_->lost.begin(), inner_->lost.end());
+    std::sort(out.begin(), out.end(), [](const State &a, const State &b) { return a.body < b.body; });
+}
+
+const std::vector<Contact> &World::contacts() const { return inner_->listener.contacts; }
+
+// --- queries
+
+std::optional<Hit> World::ray(const Vector &from, const Vector &way, const Filter &filter) const {
+    const JPH::RRayCast ray(JPH::RVec3(meters(from)), meters(way));
+    JPH::ClosestHitCollisionCollector<JPH::CastRayCollector> found;
+    inner_->system.GetNarrowPhaseQueryNoLock().CastRay(ray, JPH::RayCastSettings(), found, {}, {}, Chosen(filter));
+    if (!found.HadHit()) return std::nullopt;
+    Hit hit;
+    hit.fraction = found.mHit.mFraction;
+    const JPH::RVec3 position = ray.GetPointOnRay(hit.fraction);
+    hit.position = units(JPH::Vec3(position));
+    const JPH::Body *body = inner_->system.GetBodyLockInterfaceNoLock().TryGetBody(found.mHit.mBodyID);
+    hit.normal = plain(body->GetWorldSpaceSurfaceNormal(found.mHit.mSubShapeID2, position));
+    inner_->describe(hit, found.mHit.mBodyID, found.mHit.mSubShapeID2);
+    return hit;
+}
+
+std::optional<Hit> World::Inner::sweep(const JPH::Shape &shape, JPH::RMat44Arg start, JPH::Vec3Arg way, const Filter &filter) const {
+    JPH::ShapeCastSettings settings;
+    settings.mReturnDeepestPoint = true;
+    settings.mBackFaceModeConvex = JPH::EBackFaceMode::CollideWithBackFaces;  // tells also that it is inside if the way leads out
+    settings.mActiveEdgeMode = JPH::EActiveEdgeMode::CollideWithAll;
+    const float shrink = shrink_of(shape);
+    const JPH::RMat44 center = start.PreTranslated(shape.GetCenterOfMass());
+    const JPH::RShapeCast cast(&shape, JPH::Vec3::sReplicate(1 - shrink), center, way);
+    const JPH::RVec3 base = center.GetTranslation();
+    JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> found;
+    system.GetNarrowPhaseQueryNoLock().CastShape(cast, settings, base, found, {}, {}, Chosen(filter));
+    if (!found.HadHit()) return std::nullopt;
+    Hit hit;
+    const JPH::Vec3 normal = -found.mHit.mPenetrationAxis.NormalizedOr(JPH::Vec3::sZero());
+    // the shape reaches farther than the smaller one there
+    const float reach = std::max((way * found.mHit.mFraction - found.mHit.mContactPointOn1).Dot(normal), 0.0f) * shrink / (1 - shrink);
+    const float speed = -way.Dot(normal);
+    hit.fraction = found.mHit.mFraction;
+    if (hit.fraction <= 0) hit.depth = std::max((found.mHit.mPenetrationDepth + reach) * kMeter, 0.0f);
+    else if (speed * hit.fraction > reach) hit.fraction -= reach / speed;
+    else hit.fraction = 0;
+    hit.position = units(JPH::Vec3(base + found.mHit.mContactPointOn2));
+    hit.normal = plain(normal);
+    describe(hit, found.mHit.mBodyID2, found.mHit.mSubShapeID2);
+    return hit;
+}
+
+std::optional<Hit> World::sweep(const Shape &shape, const Vector &from, const Rotation &rotation, const Vector &way, const Filter &filter) const {
+    if (!shape.solid()) return std::nullopt;
+    return inner_->sweep(*shape.data().shape, JPH::RMat44::sRotationTranslation(quat(rotation), JPH::RVec3(meters(from))), meters(way), filter);
+}
+
+std::optional<Hit> World::sweep_box(const Vector &mins, const Vector &maxs, const Vector &from, const Vector &way, const Filter &filter) const {
+    JPH::Vec3 center;
+    JPH::BoxShape box(inner_->local_box(mins, maxs, center), 0.0f);
+    box.SetEmbedded();
+    return inner_->sweep(box, JPH::RMat44::sTranslation(JPH::RVec3(meters(from) + center)), meters(way), filter);
+}
+
+std::vector<Id> World::Inner::touching(const JPH::Shape &shape, JPH::RMat44Arg place, const Filter &filter) const {
+    JPH::CollideShapeSettings settings;
+    settings.mBackFaceMode = JPH::EBackFaceMode::CollideWithBackFaces;
+    settings.mActiveEdgeMode = JPH::EActiveEdgeMode::CollideWithAll;
+    JPH::ClosestHitPerBodyCollisionCollector<JPH::CollideShapeCollector> found;
+    system.GetNarrowPhaseQueryNoLock().CollideShape(&shape, JPH::Vec3::sReplicate(1 - shrink_of(shape)), place.PreTranslated(shape.GetCenterOfMass()), settings, place.GetTranslation(), found, {}, {}, Chosen(filter));
+    std::vector<Id> out;
+    for (const auto &hit : found.mHits) out.push_back(hit.mBodyID2.GetIndexAndSequenceNumber() + 1);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+std::vector<Id> World::touching(const Shape &shape, const Vector &position, const Rotation &rotation, const Filter &filter) const {
+    if (!shape.solid()) return {};
+    return inner_->touching(*shape.data().shape, JPH::RMat44::sRotationTranslation(quat(rotation), JPH::RVec3(meters(position))), filter);
+}
+
+std::vector<Id> World::touching_box(const Vector &mins, const Vector &maxs, const Filter &filter) const {
+    JPH::Vec3 center;
+    JPH::BoxShape box(inner_->local_box(mins, maxs, center), 0.0f);
+    box.SetEmbedded();
+    return inner_->touching(box, JPH::RMat44::sTranslation(JPH::RVec3(center)), filter);
+}
+
+}  // namespace lucid::physics

@@ -1,0 +1,233 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// Rigid bodies: Jolt Physics behind an interface without its headers. Everything of a world is called by one thread, only
+// build() may run in others. The same calls give the same result on every computer.
+namespace lucid::physics {
+
+using Id = std::uint32_t;  // of a body, never 0
+
+// Axes and units are the ones of the game: z is up, 39.37 units are a meter as in its own physics. Angles are radians, masses kilograms.
+struct Vector {
+    float x = 0, y = 0, z = 0;
+};
+struct Rotation {
+    float x = 0, y = 0, z = 0, w = 1;
+};
+
+// What a surface is made of. Friction and elasticity of two that touch are multiplied.
+struct Material {
+    std::uint32_t id = 0;  // tells queries what was hit, nothing else uses it
+    float friction = 0.8f;
+    float elasticity = 0.25f;
+    float density = 2000;  // kilograms per cubic meter
+};
+
+struct ShapeJob {
+    enum class Kind : std::uint8_t { Sphere, Capsule, Hulls, Mesh };
+    Kind kind = Kind::Hulls;
+    float radius = 0;                      // Sphere, Capsule
+    float height = 0;                      // Capsule: along z, with both ends
+    std::vector<float> points{};           // Hulls and Mesh: three for each corner
+    std::vector<std::int32_t> counts{};    // Hulls: how many corners every piece has
+    std::vector<std::int32_t> triangles{}; // Mesh: three indices from 0, counter clockwise seen from outside. Only for static and kinematic bodies
+    std::vector<Material> materials{};     // at least one, at most 32 for a mesh
+    std::vector<std::int32_t> surfaces{};  // the material of every piece or triangle, empty: the first one
+};
+
+// Bodies of all worlds can share it.
+class Shape {
+public:
+    struct Data;
+    explicit Shape(std::unique_ptr<Data> data);
+    ~Shape();
+
+    std::size_t size() const;  // bytes
+    float volume() const;      // cubic units
+    float radius() const;      // of its box, around its center
+    bool solid() const;        // not a mesh: can fall and be swept
+    const Data &data() const { return *data_; }
+
+private:
+    std::unique_ptr<Data> data_;
+};
+using ShapePtr = std::shared_ptr<const Shape>;
+
+struct Built {
+    ShapePtr shape{};
+    std::string error{};  // not empty if it failed
+};
+Built build(const ShapeJob &job) noexcept;
+
+struct WorldSettings {
+    std::uint32_t bodies = 8192;  // the most at once
+    Vector gravity{0, 0, -600};
+};
+
+enum class Kind : std::uint8_t {
+    Static,
+    Kinematic,  // moves only by carry(), nothing stops it, takes along what lies on it
+    Dynamic,
+};
+
+struct BodySettings {
+    ShapePtr shape{};
+    Kind kind = Kind::Dynamic;
+    Vector position{};
+    Rotation rotation{};
+    Vector velocity{}, spin{};  // Dynamic and not asleep
+    float mass = 0;  // 0: by the volume and the density
+    float friction = 1, elasticity = 1;  // factors for the ones of the material
+    float damping = 0.05f, turn_damping = 0.05f;
+    float max_speed = 4000, max_spin = 62.8f;
+    std::uint32_t contents = 1;   // what the mask of a query looks for
+    std::uint32_t layers = 1;     // two bodies collide if the mask of each one has a layer of the other one
+    std::uint32_t mask = ~0u;
+    std::uint32_t group = 0;      // bodies with the same one never collide, except 0
+    bool fast = true;             // does not jump through thin things
+    bool asleep = false;
+};
+
+enum class Property : std::uint8_t { Mass, Friction, Elasticity, Damping, TurnDamping, MaxSpeed, MaxSpin, Contents, Group, Fast, Frozen };
+std::optional<Property> find_property(std::string_view name);
+enum class Tuning : std::uint8_t { GravityX, GravityY, GravityZ, SleepSpeed, SleepTime, HitSpeed, Iterations };
+std::optional<Tuning> find_tuning(std::string_view name);
+
+// Where pull() brings a body, with the limits of its strength.
+struct Target {
+    Vector position{};
+    std::optional<Rotation> rotation{};
+    float max_speed = 1000;       // units per second
+    float max_spin = 12.6f;       // radians per second
+    float max_force = 0;          // kilograms * units per second², 0: no limit
+};
+
+struct State {
+    enum class Change : std::uint8_t {
+        Moved,
+        Slept,  // came to rest
+        Lost,   // left the world and was removed
+    };
+    Id body = 0;
+    Change change = Change::Moved;
+    Vector position{};
+    Rotation rotation{};
+    Vector velocity{}, spin{};
+};
+
+// Two bodies that came together, once for each pair and step.
+struct Contact {
+    Id first = 0, second = 0;
+    Vector position{};
+    Vector normal{};  // from the second to the first one
+    float speed = 0;  // units per second
+};
+
+struct Step {
+    std::uint32_t awake = 0;
+    bool overflow = false;  // too many contacts at once, things fall through each other
+};
+
+struct Filter {
+    std::uint32_t mask = ~0u;
+    std::vector<Id> ignored{};
+};
+
+struct Hit {
+    float fraction = 1;
+    Id body = 0;
+    Vector position{};
+    Vector normal{};             // away from what was hit
+    float depth = 0;             // how far it is inside at the start
+    std::uint32_t material = 0;  // Material::id
+    std::int32_t part = 0;       // which piece or triangle, from 0
+};
+
+class Engine;
+
+class World {
+public:
+    ~World();
+    World(const World &) = delete;
+    World &operator=(const World &) = delete;
+
+    std::size_t bodies() const;
+    void tune(Tuning tuning, double value);
+
+    // 0 if the world is full or the shape does not fit to the kind.
+    Id add(const BodySettings &settings);
+    // Everything below is `false` if there is no such body or it is of the wrong kind. What lies on a body wakes up if it goes away or changes.
+    bool remove(Id body);
+    bool set(Id body, Property property, double value);
+    bool set_shape(Id body, ShapePtr shape);
+    // Puts it there, without a way.
+    bool place(Id body, const Vector &position, const Rotation &rotation);
+    // Kinematic: is there after this time, 0 is the next step.
+    bool carry(Id body, const Vector &position, const Rotation &rotation, float seconds);
+    // Dynamic
+    bool set_velocity(Id body, const Vector &velocity);
+    bool set_spin(Id body, const Vector &spin);
+    bool push(Id body, const Vector &impulse, const std::optional<Vector> &position);
+    bool force(Id body, const Vector &force, const std::optional<Vector> &position);  // for the next step
+    bool set_gravity(Id body, const std::optional<Vector> &gravity);
+    bool pull(Id body, const Target &target);
+    bool release(Id body);
+    bool wake(Id body);
+    bool sleep(Id body);
+    std::optional<State> find(Id body) const;  // Slept if it rests
+    float mass(Id body) const;
+    // Wakes everything that touches the box.
+    void wake(const Vector &mins, const Vector &maxs);
+
+    // `parts` steps with an equal part of the time.
+    Step step(float seconds, int parts);
+    // Of the last step, sorted by body.
+    void moved(std::vector<State> &out) const;
+    const std::vector<Contact> &contacts() const;
+
+    // The nearest hit on the way from `from` to `from + way`.
+    std::optional<Hit> ray(const Vector &from, const Vector &way, const Filter &filter) const;
+    // Moves the shape along the way. Meshes can only be hit.
+    std::optional<Hit> sweep(const Shape &shape, const Vector &from, const Rotation &rotation, const Vector &way, const Filter &filter) const;
+    std::optional<Hit> sweep_box(const Vector &mins, const Vector &maxs, const Vector &from, const Vector &way, const Filter &filter) const;
+    // The bodies that reach into the shape, sorted. Those that only lie against it do not.
+    std::vector<Id> touching(const Shape &shape, const Vector &position, const Rotation &rotation, const Filter &filter) const;
+    std::vector<Id> touching_box(const Vector &mins, const Vector &maxs, const Filter &filter) const;
+
+private:
+    friend class Engine;
+    struct Inner;
+    explicit World(std::unique_ptr<Inner> inner);
+    std::unique_ptr<Inner> inner_;
+};
+
+// What all worlds of one thread share: the threads that help and memory for a step.
+class Engine {
+public:
+    explicit Engine(int threads);
+    ~Engine();
+    Engine(const Engine &) = delete;
+    Engine &operator=(const Engine &) = delete;
+
+    std::unique_ptr<World> open(const WorldSettings &settings);
+
+    struct Shared;
+
+private:
+    std::unique_ptr<Shared> shared_;
+};
+
+// Finite and not far outside of what a world can have. All functions above need such numbers, impulses and forces can be larger.
+bool is_usable(const Vector &vector);
+bool is_usable(const Rotation &rotation);
+bool is_strength(const Vector &vector);
+
+}  // namespace lucid::physics

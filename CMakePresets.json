@@ -7,7 +7,7 @@
         { "name": "osx64", "inherits": "base", "cacheVariables": { "CMAKE_OSX_ARCHITECTURES": "x86_64", "CMAKE_OSX_DEPLOYMENT_TARGET": "11.0" } },
         { "name": "mingw64", "inherits": "base", "toolchainFile": "${sourceDir}/cmake/mingw64.cmake" },
         { "name": "bench", "inherits": "base", "cacheVariables": { "LUCID_BENCH": "ON" } },
-        { "name": "asan", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_C_FLAGS": "-fsanitize=address,undefined", "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined" } },
+        { "name": "asan", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-sanitize=vptr", "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize=vptr" } },
         { "name": "tsan", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_C_FLAGS": "-fsanitize=thread", "CMAKE_CXX_FLAGS": "-fsanitize=thread" } },
         { "name": "fuzz", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_C_COMPILER": "clang", "CMAKE_CXX_COMPILER": "clang++", "LUCID_FUZZ": "ON", "LUCID_TESTS": "OFF", "CMAKE_C_FLAGS": "-fsanitize=address,undefined,fuzzer-no-link", "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined,fuzzer-no-link" } }
     ],
@@ -17,8 +17,8 @@
         { "name": "osx64", "configurePreset": "osx64" },
         { "name": "mingw64", "configurePreset": "mingw64" },
         { "name": "bench", "configurePreset": "bench" },
-        { "name": "asan", "configurePreset": "asan", "targets": ["core_test", "net_test", "codec_test", "crypto_test", "image_test", "audio_test", "http_test", "websocket_test", "server_test", "files_test", "shader_test"] },
-        { "name": "tsan", "configurePreset": "tsan", "targets": ["core_test", "net_test", "codec_test", "crypto_test", "image_test", "audio_test", "http_test", "websocket_test", "server_test", "files_test", "shader_test"] },
-        { "name": "fuzz", "configurePreset": "fuzz", "targets": ["codec_fuzz", "crypto_fuzz", "image_fuzz", "audio_fuzz", "dns_fuzz"] }
+        { "name": "asan", "configurePreset": "asan", "targets": ["core_test", "net_test", "codec_test", "crypto_test", "image_test", "audio_test", "physics_test", "http_test", "websocket_test", "server_test", "files_test", "shader_test"] },
+        { "name": "tsan", "configurePreset": "tsan", "targets": ["core_test", "net_test", "codec_test", "crypto_test", "image_test", "audio_test", "physics_test", "http_test", "websocket_test", "server_test", "files_test", "shader_test"] },
+        { "name": "fuzz", "configurePreset": "fuzz", "targets": ["codec_fuzz", "crypto_fuzz", "image_fuzz", "audio_fuzz", "physics_fuzz", "dns_fuzz"] }
     ]
 }

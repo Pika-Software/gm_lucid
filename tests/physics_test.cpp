@@ -1,0 +1,848 @@
+// Tests of the physics without Lua. Usage: physics_test [name], physics_test --hash prints numbers that have to be the same on
+// every computer, physics_test --bench
+#include "../src/core/physics.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace lucid::physics;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+
+int failures = 0;
+
+#define CHECK(condition)                                                  \
+    do {                                                                  \
+        if (!(condition)) {                                               \
+            std::printf("  %s:%d: %s\n", __FILE__, __LINE__, #condition); \
+            ++failures;                                                   \
+        }                                                                 \
+    } while (0)
+
+#define CHECK_NEAR(value, wanted, most)                                                                                            \
+    do {                                                                                                                           \
+        const double got_ = (value), want_ = (wanted);                                                                             \
+        if (!(std::abs(got_ - want_) <= (most))) {                                                                                 \
+            std::printf("  %s:%d: %s is %g and not %g\n", __FILE__, __LINE__, #value, got_, want_);                                \
+            ++failures;                                                                                                            \
+        }                                                                                                                          \
+    } while (0)
+
+constexpr float kTick = 1.0f / 66;
+constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+
+void add_box(ShapeJob &job, Vector mins, Vector maxs, std::int32_t material = 0) {
+    for (int i = 0; i < 8; ++i) {
+        job.points.push_back(i & 1 ? maxs.x : mins.x);
+        job.points.push_back(i & 2 ? maxs.y : mins.y);
+        job.points.push_back(i & 4 ? maxs.z : mins.z);
+    }
+    job.counts.push_back(8);
+    job.surfaces.push_back(material);
+}
+
+ShapePtr shape(const ShapeJob &job) {
+    Built built = build(job);
+    if (built.shape == nullptr) std::printf("  no shape: %s\n", built.error.c_str()), ++failures;
+    return built.shape;
+}
+
+ShapePtr box(Vector mins, Vector maxs, Material material = {}) {
+    ShapeJob job;
+    job.materials = {material};
+    add_box(job, mins, maxs);
+    return shape(job);
+}
+ShapePtr cube(float half, Material material = {}) { return box({-half, -half, -half}, {half, half, half}, material); }
+
+ShapePtr ball(float radius, Material material = {}) {
+    ShapeJob job;
+    job.kind = ShapeJob::Kind::Sphere;
+    job.radius = radius;
+    job.materials = {material};
+    return shape(job);
+}
+
+// Two triangles that look up at z = 0.
+ShapeJob ground(float half) {
+    ShapeJob job;
+    job.kind = ShapeJob::Kind::Mesh;
+    job.points = {-half, -half, 0, half, -half, 0, half, half, 0, -half, half, 0};
+    job.triangles = {0, 1, 2, 0, 2, 3};
+    job.materials = {{}};
+    return job;
+}
+
+BodySettings body(ShapePtr shape, Vector position, Kind kind = Kind::Dynamic) {
+    BodySettings settings;
+    settings.shape = std::move(shape);
+    settings.position = position;
+    settings.kind = kind;
+    return settings;
+}
+
+struct Place {
+    explicit Place(WorldSettings settings = {}, int threads = 0) : engine(threads), world(engine.open(settings)) {}
+    // its top is at z = 0
+    Id floor() { return world->add(body(box({-2000, -2000, -50}, {2000, 2000, 0}), {}, Kind::Static)); }
+    void run(double seconds) {
+        for (int i = 0; i < seconds * 66; ++i) {
+            const Step step = world->step(kTick, 1);
+            awake = step.awake;
+            overflow = overflow || step.overflow;
+            contacts.insert(contacts.end(), world->contacts().begin(), world->contacts().end());
+            std::vector<State> states;
+            world->moved(states);
+            for (const State &state : states) last[state.body] = state;
+        }
+    }
+    State at(Id id) { return world->find(id).value_or(State{}); }
+
+    Engine engine;
+    std::unique_ptr<World> world;
+    std::uint32_t awake = 0;
+    bool overflow = false;
+    std::vector<Contact> contacts;
+    std::map<Id, State> last;
+};
+
+// --- shapes
+
+void shapes() {
+    CHECK_NEAR(cube(16)->volume(), 32 * 32 * 32, 5);
+    CHECK_NEAR(cube(16)->radius(), 16 * std::sqrt(3.0), 0.01);
+    CHECK_NEAR(ball(10)->volume(), 4.0 / 3 * 3.14159265 * 1000, 1);
+    CHECK(cube(16)->solid());
+    CHECK(cube(16)->size() > 50);
+
+    ShapeJob capsule;
+    capsule.kind = ShapeJob::Kind::Capsule;
+    capsule.radius = 16;
+    capsule.height = 72;
+    capsule.materials = {{}};
+    Place place;
+    const Id standing = place.world->add(body(shape(capsule), {0, 0, 0}, Kind::Static));
+    const auto top = place.world->ray({0, 0, 100}, {0, 0, -200}, {});
+    CHECK(top && top->body == standing);
+    if (top) CHECK_NEAR(top->position.z, 36, 0.01);
+    const auto side = place.world->ray({100, 0, 0}, {-200, 0, 0}, {});
+    if (side) CHECK_NEAR(side->position.x, 16, 0.01);
+    CHECK(side.has_value());
+    capsule.height = 32;  // is a ball
+    CHECK_NEAR(shape(capsule)->volume(), ball(16)->volume(), 1);
+
+    // a tetrahedron
+    ShapeJob tetra;
+    tetra.points = {0, 0, 0, 30, 0, 0, 0, 30, 0, 0, 0, 30};
+    tetra.counts = {4};
+    tetra.materials = {{}};
+    CHECK_NEAR(shape(tetra)->volume(), 30 * 30 * 30 / 6.0, 200);
+
+    ShapeJob two;
+    two.materials = {{}};
+    add_box(two, {0, 0, 0}, {10, 10, 10});
+    add_box(two, {20, 0, 0}, {30, 10, 10});
+    CHECK_NEAR(shape(two)->volume(), 2000, 1);
+
+    // a turned box is a hull
+    ShapeJob turned;
+    turned.materials = {{}};
+    const float d = 10 * std::sqrt(2.0f);
+    for (const float z : {-10.0f, 10.0f}) {
+        for (const auto &[x, y] : {std::pair{d, 0.0f}, {0.0f, d}, {-d, 0.0f}, {0.0f, -d}}) turned.points.insert(turned.points.end(), {x, y, z});
+    }
+    turned.counts = {8};
+    CHECK_NEAR(shape(turned)->volume(), 8000, 80);
+
+    const auto fails = [](ShapeJob job, const char *what) {
+        const Built built = build(job);
+        if (built.shape != nullptr || built.error.empty()) std::printf("  %s was built\n", what), ++failures;
+    };
+    fails({}, "nothing");
+    ShapeJob job = tetra;
+    job.materials.clear();
+    fails(job, "without a material");
+    job = tetra;
+    job.points[4] = kNaN;
+    fails(job, "NaN");
+    job = tetra;
+    job.points[4] = 1e9f;
+    fails(job, "far away");
+    job = tetra;
+    job.points[11] = 0;
+    fails(job, "flat");
+    job = tetra;
+    job.counts = {5};
+    fails(job, "missing corners");
+    job = tetra;
+    job.counts = {3};
+    fails(job, "three corners");
+    job = tetra;
+    job.counts = {-1};
+    fails(job, "negative count");
+    job = tetra;
+    job.surfaces = {1};
+    fails(job, "unknown material");
+    job = tetra;
+    job.points.pop_back();
+    fails(job, "half a corner");
+    job = tetra;
+    std::fill(job.points.begin(), job.points.end(), 5.0f);
+    fails(job, "a single point");
+    job = ground(100);
+    job.triangles[3] = 4;
+    fails(job, "unknown corner");
+    job = ground(100);
+    job.triangles[3] = -1;
+    fails(job, "negative corner");
+    job = ground(100);
+    job.materials.resize(33);
+    fails(job, "33 materials");
+    job = ground(100);
+    job.triangles = {0, 0, 1};
+    fails(job, "a line as triangle");
+    job = capsule;
+    job.height = 10;
+    fails(job, "short capsule");
+    job.kind = ShapeJob::Kind::Sphere;
+    job.radius = kNaN;
+    fails(job, "NaN as radius");
+    job = tetra;
+    job.materials[0].density = 0;
+    fails(job, "no density");
+}
+
+// --- movement
+
+void fall() {
+    Place place;
+    const Id floor = place.floor();
+    const Id crate = place.world->add(body(cube(16), {0, 0, 200}));
+    CHECK(floor != 0 && crate != 0 && place.world->bodies() == 2);
+    CHECK_NEAR(place.world->mass(crate), 32 * 32 * 32 * 2000 / 61023.7, 0.5);
+    CHECK(place.world->mass(floor) == 0);
+    place.run(0.5);
+    // 1/2 g t²
+    CHECK_NEAR(place.at(crate).position.z, 200 - 300 * 0.25, 8);
+    CHECK_NEAR(place.at(crate).velocity.z, -300, 12);
+    CHECK(place.last[crate].change == State::Change::Moved && place.awake == 1);
+    place.run(3);
+    CHECK_NEAR(place.at(crate).position.z, 16, 0.9);
+    CHECK(place.awake == 0 && place.last[crate].change == State::Change::Slept);
+    CHECK(place.contacts.size() >= 1);
+    if (!place.contacts.empty()) {
+        const Contact &hit = place.contacts[0];
+        CHECK(std::min(hit.first, hit.second) == std::min(floor, crate) && std::max(hit.first, hit.second) == std::max(floor, crate));
+        CHECK_NEAR(hit.speed, std::sqrt(2 * 600 * 184), 15);
+        CHECK_NEAR(hit.normal.z, hit.first == crate ? 1 : -1, 0.01);
+        CHECK_NEAR(hit.position.z, 0, 4);
+    }
+    std::vector<State> states;
+    place.world->step(kTick, 1);
+    place.world->moved(states);
+    CHECK(states.empty());
+
+    // the floor goes away: it falls again
+    CHECK(place.world->remove(floor));
+    CHECK(!place.world->remove(floor) && !place.world->find(floor));
+    place.run(0.5);
+    CHECK(place.at(crate).position.z < 0);
+}
+
+void tower() {
+    Place place;
+    place.floor();
+    std::vector<Id> crates;
+    const ShapePtr crate = cube(16);
+    for (int i = 0; i < 10; ++i) crates.push_back(place.world->add(body(crate, {0, 0, 16.0f + 32 * static_cast<float>(i)})));
+    place.run(5);
+    for (std::size_t i = 0; i < crates.size(); ++i) {
+        const State state = place.at(crates[i]);
+        CHECK_NEAR(state.position.z, 16 + 32 * static_cast<double>(i), 5);
+        CHECK_NEAR(std::hypot(state.position.x, state.position.y), 0, 3);
+    }
+    // the lowest one goes away from below the others that sleep
+    for (const Id id : crates) place.world->sleep(id);
+    const float before = place.at(crates[9]).position.z;
+    place.world->remove(crates[0]);
+    place.run(2);
+    CHECK_NEAR(place.at(crates[9]).position.z, before - 32, 6);
+}
+
+void velocity() {
+    Place place;
+    WorldSettings empty;
+    empty.gravity = {};
+    const auto world = place.engine.open(empty);
+    BodySettings settings = body(cube(10), {});
+    settings.velocity = {100, 0, 0};
+    settings.damping = settings.turn_damping = 0;
+    const Id a = world->add(settings);
+    for (int i = 0; i < 66; ++i) world->step(kTick, 2);
+    CHECK_NEAR(world->find(a)->position.x, 100, 0.1);
+    CHECK(world->set_spin(a, {0, 0, 1}));
+    CHECK(world->set_velocity(a, {0, 50, 0}));
+    CHECK_NEAR(world->find(a)->velocity.y, 50, 0.01);
+    for (int i = 0; i < 66; ++i) world->step(kTick, 1);
+    const State state = *world->find(a);
+    CHECK_NEAR(2 * std::atan2(state.rotation.z, state.rotation.w), 1, 0.01);
+    CHECK_NEAR(state.position.y, 50, 0.1);
+
+    world->set_velocity(a, {});
+    world->set_spin(a, {});
+    const float mass = world->mass(a);
+    CHECK(world->push(a, {0, 0, mass * 30}, std::nullopt));
+    CHECK_NEAR(world->find(a)->velocity.z, 30, 0.01);
+    CHECK_NEAR(world->find(a)->spin.y, 0, 0.001);
+    CHECK(world->push(a, {0, 0, mass * 30}, Vector{state.position.x + 10, state.position.y, state.position.z}));
+    CHECK(world->find(a)->spin.y < -0.1f);
+    world->set_velocity(a, {});
+    world->set_spin(a, {});
+    // a force for one step
+    CHECK(world->force(a, {mass * 660, 0, 0}, std::nullopt));
+    world->step(kTick, 4);
+    CHECK_NEAR(world->find(a)->velocity.x, 10, 0.05);
+    world->step(kTick, 4);
+    CHECK_NEAR(world->find(a)->velocity.x, 10, 0.05);
+    // limits
+    CHECK(world->push(a, {1e12f, 1e12f, 0}, Vector{3e6f, 0, -3e6f}));
+    CHECK(world->force(a, {1e12f, 1e12f, 0}, Vector{3e6f, 0, -3e6f}));
+    world->step(kTick, 1);
+    CHECK_NEAR(std::hypot(world->find(a)->velocity.x, world->find(a)->velocity.y), 4000, 1);
+    CHECK(is_strength({1e12f, 0, -1e12f}) && !is_strength({1e13f, 0, 0}) && !is_strength({0, kNaN, 0}));
+    CHECK(world->set_velocity(a, {1e6f, 0, 0}));
+    CHECK_NEAR(world->find(a)->velocity.x, 4000, 1);
+    CHECK(world->set(a, Property::MaxSpeed, 100));
+    CHECK_NEAR(world->find(a)->velocity.x, 100, 1);
+    CHECK(world->set(a, Property::Mass, 7));
+    CHECK_NEAR(world->mass(a), 7, 0.001);
+}
+
+void gravity() {
+    Place place;
+    const Id a = place.world->add(body(cube(10), {0, 0, 1000}));
+    const Id b = place.world->add(body(cube(10), {100, 0, 1000}));
+    CHECK(place.world->set_gravity(b, Vector{600, 0, 0}));
+    place.run(0.5);
+    CHECK_NEAR(place.at(b).position.z, 1000, 0.1);
+    CHECK_NEAR(place.at(b).velocity.x, 300, 12);
+    CHECK_NEAR(place.at(a).velocity.x, 0, 0.1);
+    CHECK(place.world->set_gravity(b, std::nullopt));
+    place.run(0.5);
+    CHECK_NEAR(place.at(b).velocity.z, -300, 12);
+    place.world->tune(Tuning::GravityZ, 0);
+    place.world->set_velocity(a, {});
+    place.run(0.5);
+    CHECK_NEAR(place.at(a).velocity.z, 0, 0.1);
+}
+
+void lift() {
+    Place place;
+    place.floor();
+    const Id plate = place.world->add(body(box({-50, -50, -5}, {50, 50, 5}), {0, 0, 5}, Kind::Kinematic));
+    const Id crate = place.world->add(body(cube(10), {20, 0, 20}));
+    place.run(2);
+    CHECK(place.awake == 0);
+    CHECK(place.world->carry(plate, {0, 100, 205}, {}, 2));
+    CHECK(!place.world->carry(crate, {}, {}, 2));
+    place.run(1);
+    CHECK_NEAR(place.at(plate).position.z, 105, 5);
+    CHECK_NEAR(place.at(plate).velocity.z, 100, 1);
+    CHECK_NEAR(place.at(crate).position.z, 120, 6);
+    CHECK_NEAR(place.at(crate).position.y, 50, 6);
+    place.run(1.1);
+    CHECK_NEAR(place.at(plate).position.z, 205, 0.01);
+    CHECK_NEAR(place.at(plate).position.y, 100, 0.01);
+    CHECK_NEAR(place.at(plate).velocity.z, 0, 0.001);
+    place.run(2);
+    CHECK_NEAR(place.at(plate).position.z, 205, 0.01);
+    CHECK_NEAR(place.at(crate).position.z, 220, 1);
+    CHECK_NEAR(place.at(crate).position.x, 20, 2);
+    // the sudden stop throws it up, so it flies on a bit
+    CHECK(place.at(crate).position.y > 100 && place.at(crate).position.y < 120);
+    CHECK(place.awake == 0);
+    // in the next step
+    CHECK(place.world->carry(plate, {0, 100, 200}, {}, 0));
+    place.run(0.05);
+    CHECK_NEAR(place.at(plate).position.z, 200, 0.01);
+    // away from below
+    CHECK(place.world->place(plate, {500, 0, 5}, {}));
+    place.run(2);
+    CHECK_NEAR(place.at(crate).position.z, 10, 1);
+}
+
+void pull() {
+    Place place;
+    place.floor();
+    const Id crate = place.world->add(body(cube(10), {0, 0, 10}));
+    Target target;
+    target.position = {100, 0, 100};
+    target.rotation = Rotation{0, 0, std::sqrt(0.5f), std::sqrt(0.5f)};
+    CHECK(place.world->pull(crate, target));
+    float most = 0;
+    for (int i = 0; i < 132; ++i) {
+        place.run(0.01);
+        most = std::max(most, place.at(crate).position.x);
+    }
+    CHECK_NEAR(place.at(crate).position.x, 100, 0.2);
+    CHECK_NEAR(place.at(crate).position.z, 100, 0.2);
+    CHECK_NEAR(place.at(crate).rotation.z, std::sqrt(0.5), 0.01);
+    CHECK(most < 101);
+    // it is allowed to rest in the air
+    place.run(2);
+    CHECK(place.awake == 0);
+    CHECK_NEAR(place.at(crate).position.z, 100, 0.5);
+    CHECK(place.world->release(crate));
+    CHECK(!place.world->release(crate));
+    place.run(2);
+    CHECK_NEAR(place.at(crate).position.z, 10, 1);
+    // less than its weight does not lift it, more does
+    target.max_force = place.world->mass(crate) * 500;
+    CHECK(place.world->pull(crate, target));
+    place.run(1);
+    CHECK(place.at(crate).position.z < 15);
+    target.max_force = place.world->mass(crate) * 1200;
+    CHECK(place.world->pull(crate, target));
+    place.run(3);
+    CHECK_NEAR(place.at(crate).position.z, 100, 0.5);
+}
+
+void properties() {
+    Place place;
+    const Id floor = place.floor();
+    const Id crate = place.world->add(body(cube(10), {0, 0, 10}));
+    CHECK(!place.world->set(floor, Property::Mass, 5) && !place.world->set(floor, Property::Damping, 5) && !place.world->set(floor, Property::Frozen, 1));
+    CHECK(!place.world->set(crate, Property::Mass, std::numeric_limits<double>::quiet_NaN()));
+    CHECK(!place.world->set(12345, Property::Mass, 1) && !place.world->set(0, Property::Mass, 1));
+    CHECK(find_property("turn_damping") == Property::TurnDamping && !find_property("x"));
+    CHECK(find_tuning("hit_speed") == Tuning::HitSpeed && !find_tuning(""));
+
+    // ice
+    place.run(1);
+    place.world->set_velocity(crate, {200, 0, 0});
+    place.run(2);
+    const float rough = place.at(crate).position.x;
+    CHECK(rough < 60 && rough > 10);
+    CHECK(place.world->set(floor, Property::Friction, 0));
+    place.world->set_velocity(crate, {200, 0, 0});
+    place.run(2);
+    CHECK(place.at(crate).position.x > rough + 300);
+
+    // frozen in the air, others stand on it
+    CHECK(place.world->place(crate, {0, 0, 100}, {}));
+    CHECK(place.world->set(crate, Property::Frozen, 1));
+    const Id rider = place.world->add(body(cube(5), {0, 0, 120}));
+    place.run(2);
+    CHECK_NEAR(place.at(crate).position.z, 100, 0.01);
+    CHECK_NEAR(place.at(rider).position.z, 115, 0.5);
+    CHECK(!place.world->set_velocity(crate, {0, 0, 1}) && !place.world->pull(crate, {}) && !place.world->push(crate, {1, 0, 0}, std::nullopt));
+    CHECK(place.world->set(crate, Property::Frozen, 1));
+    CHECK(place.world->set(crate, Property::Frozen, 0));
+    place.run(2);
+    CHECK(place.at(crate).position.z < 12);
+
+    // another shape
+    const float mass = place.world->mass(crate);
+    CHECK(place.world->set_shape(crate, cube(20)));
+    CHECK_NEAR(place.world->mass(crate), mass, 0.01);
+    CHECK(!place.world->set_shape(crate, shape(ground(10))));
+    CHECK(!place.world->set_shape(crate, nullptr));
+    place.run(2);
+    CHECK_NEAR(place.at(crate).position.z, 20, 1);
+}
+
+void bounce() {
+    Place place;
+    Material rubber;
+    rubber.elasticity = 1;
+    ShapeJob job = ground(500);
+    job.materials = {rubber};
+    place.world->add(body(shape(job), {}, Kind::Static));
+    BodySettings settings = body(ball(10, rubber), {0, 0, 110});
+    settings.damping = 0;
+    const Id jumps = place.world->add(settings);
+    const Id lies = place.world->add(body(ball(10), {100, 0, 110}));
+    float highest = 0, other = 0;
+    for (int i = 0; i < 100; ++i) {
+        place.run(0.01);
+        if (i > 45) highest = std::max(highest, place.at(jumps).position.z), other = std::max(other, place.at(lies).position.z);
+    }
+    CHECK_NEAR(highest, 110, 8);
+    CHECK(other < 30);
+}
+
+void fast() {
+    Place place;
+    WorldSettings empty;
+    empty.gravity = {};
+    const auto world = place.engine.open(empty);
+    world->add(body(box({0, -100, -100}, {1, 100, 100}), {500, 0, 0}, Kind::Static));
+    BodySettings settings = body(ball(2), {});
+    settings.velocity = {4000, 0, 0};
+    const Id stopped = world->add(settings);
+    settings.position = {0, 50, 0};
+    settings.fast = false;
+    const Id through = world->add(settings);
+    for (int i = 0; i < 30; ++i) world->step(kTick, 1);
+    CHECK(world->find(stopped)->position.x < 500);
+    CHECK(world->find(through)->position.x > 600);
+}
+
+// --- who meets whom
+
+void layers() {
+    Place place;
+    BodySettings floor = body(box({-500, -500, -10}, {500, 500, 0}), {}, Kind::Static);
+    floor.layers = 2;
+    place.world->add(floor);
+    BodySettings settings = body(cube(10), {0, 0, 50});
+    settings.mask = 2;
+    const Id stands = place.world->add(settings);
+    settings.position = {100, 0, 50};
+    settings.mask = 1;
+    const Id falls = place.world->add(settings);
+    settings.mask = ~0u;
+    settings.position = {200, 0, 50};
+    settings.group = 7;
+    const Id lower = place.world->add(settings);
+    settings.position.z = 100;
+    const Id upper = place.world->add(settings);
+    place.run(3);
+    CHECK_NEAR(place.at(stands).position.z, 10, 1);
+    CHECK(place.at(falls).position.z < -100);
+    CHECK_NEAR(place.at(lower).position.z, 10, 1);
+    CHECK_NEAR(place.at(upper).position.z, 10, 1);
+    CHECK(place.world->set(upper, Property::Group, 0));
+    place.run(1);
+    CHECK(std::hypot(place.at(upper).position.z - place.at(lower).position.z, place.at(upper).position.x - place.at(lower).position.x) > 15);
+}
+
+// --- queries
+
+void rays() {
+    Place place;
+    ShapeJob job;
+    Material wood, stone;
+    wood.id = 11;
+    stone.id = 0xFFFFFFFF;
+    job.materials = {wood, stone};
+    add_box(job, {-10, -10, -10}, {10, 10, 10}, 1);
+    add_box(job, {30, -10, -10}, {50, 10, 10}, 0);
+    BodySettings settings = body(shape(job), {100, 0, 0}, Kind::Static);
+    settings.contents = 4;
+    const Id two = place.world->add(settings);
+    auto hit = place.world->ray({0, 0, 0}, {200, 0, 0}, {});
+    CHECK(hit && hit->body == two && hit->part == 0 && hit->material == 0xFFFFFFFF);
+    if (hit) {
+        CHECK_NEAR(hit->fraction, 0.45, 0.0001);
+        CHECK_NEAR(hit->position.x, 90, 0.01);
+        CHECK_NEAR(hit->normal.x, -1, 0.001);
+    }
+    hit = place.world->ray({300, 0, 0}, {-300, 0, 0}, {});
+    CHECK(hit && hit->part == 1 && hit->material == 11);
+    if (hit) CHECK_NEAR(hit->position.x, 150, 0.01);
+    CHECK(!place.world->ray({0, 0, 0}, {80, 0, 0}, {}));
+    CHECK(!place.world->ray({0, 20, 0}, {200, 0, 0}, {}));
+    CHECK(!place.world->ray({0, 0, 0}, {200, 0, 0}, {.mask = 3}));
+    CHECK(place.world->ray({0, 0, 0}, {200, 0, 0}, {.mask = 6}).has_value());
+    CHECK(!place.world->ray({0, 0, 0}, {200, 0, 0}, {.ignored = {two}}));
+    place.world->set(two, Property::Contents, 1);
+    CHECK(place.world->ray({0, 0, 0}, {200, 0, 0}, {.mask = 3}).has_value());
+    // from inside
+    hit = place.world->ray({100, 0, 0}, {200, 0, 0}, {});
+    CHECK(hit && hit->fraction == 0);
+
+    // a turned mesh: which triangle, from above only
+    ShapeJob mesh = ground(100);
+    mesh.materials = {wood, stone};
+    mesh.surfaces = {0, 1};
+    BodySettings wall = body(shape(mesh), {0, 500, 0}, Kind::Static);
+    wall.rotation = {std::sqrt(0.5f), 0, 0, std::sqrt(0.5f)};  // up becomes -y
+    const Id mesh_body = place.world->add(wall);
+    hit = place.world->ray({50, 400, -20}, {0, 200, 0}, {});
+    CHECK(hit && hit->body == mesh_body && hit->part == 0 && hit->material == 11);
+    if (hit) {
+        CHECK_NEAR(hit->normal.y, -1, 0.001);
+        CHECK_NEAR(hit->fraction, 0.5, 0.0001);
+    }
+    hit = place.world->ray({-50, 400, 20}, {0, 200, 0}, {});
+    CHECK(hit && hit->part == 1 && hit->material == 0xFFFFFFFF);
+    CHECK(!place.world->ray({50, 600, -20}, {0, -200, 0}, {}));
+    // no way at all
+    CHECK(!place.world->ray({0, 0, 0}, {}, {}));
+}
+
+void sweeps() {
+    Place place;
+    const Id floor = place.floor();
+    auto hit = place.world->sweep_box({-16, -16, 0}, {16, 16, 72}, {0, 0, 100}, {0, 0, -200}, {});
+    CHECK(hit && hit->body == floor);
+    if (hit) {
+        CHECK_NEAR(hit->fraction, 0.5, 0.0005);
+        CHECK_NEAR(hit->normal.z, 1, 0.001);
+        CHECK_NEAR(hit->position.z, 0, 0.05);
+        CHECK(hit->depth == 0);
+    }
+    // stuck in it
+    hit = place.world->sweep_box({-16, -16, 0}, {16, 16, 72}, {0, 0, -3}, {0, 0, 50}, {});
+    CHECK(hit && hit->fraction == 0);
+    if (hit) {
+        CHECK_NEAR(hit->depth, 3, 0.05);
+        CHECK_NEAR(hit->normal.z, 1, 0.01);
+    }
+    CHECK(!place.world->sweep_box({-16, -16, 0}, {16, 16, 72}, {0, 0, 1}, {100, 0, 0}, {}));
+    // it stands exactly on it
+    CHECK(!place.world->sweep_box({-16, -16, 0}, {16, 16, 72}, {0, 0, 0}, {100, 0, 0}, {}));
+    CHECK(!place.world->sweep_box({-16, -16, 0}, {16, 16, 72}, {0, 0, 0}, {0, 0, 10}, {}));
+    hit = place.world->sweep_box({-16, -16, 0}, {16, 16, 72}, {0, 0, 0}, {0, 0, -10}, {});
+    CHECK(hit && hit->fraction < 0.001f);
+    if (hit) CHECK_NEAR(hit->normal.z, 1, 0.001);
+    // from hit to hit without a gap: always there again, and it can always go on
+    Vector at{0, 0, 0};
+    for (int i = 1; i < 40; ++i) {
+        at.z = static_cast<float>(i) * 1.7f;
+        hit = place.world->sweep_box({-16, -16, 0}, {16, 16, 72}, at, {30, 7, -100}, {});
+        CHECK(hit.has_value());
+        if (!hit) break;
+        at = {at.x + 30 * hit->fraction, at.y + 7 * hit->fraction, at.z - 100 * hit->fraction};
+        CHECK_NEAR(at.z, 0, 0.0005);
+        CHECK(!place.world->sweep_box({-16, -16, 0}, {16, 16, 72}, at, {30, -90, 0}, {}));
+        CHECK(place.world->touching_box({at.x - 16, at.y - 16, at.z}, {at.x + 16, at.y + 16, at.z + 72}, {}).empty());
+    }
+    CHECK(!place.world->sweep_box({-16, -16, 0}, {16, 16, 72}, {0, 0, 100}, {0, 0, -200}, {.ignored = {floor}}));
+
+    const auto wall = place.world->add(body(shape(ground(100)), {0, 0, 300}, Kind::Static));
+    const float turn = std::sqrt(0.5f);
+    // a long stick on its end
+    const ShapePtr stick = box({-50, -2, -2}, {50, 2, 2});
+    hit = place.world->sweep(*stick, {0, 0, 500}, {0, turn, 0, turn}, {0, 0, -300}, {});
+    CHECK(hit && hit->body == wall);
+    if (hit) CHECK_NEAR(hit->fraction, 0.5, 0.002);
+    hit = place.world->sweep(*stick, {0, 0, 500}, {}, {0, 0, -300}, {});
+    if (hit) CHECK_NEAR(hit->fraction, 198.0 / 300, 0.002);
+    CHECK(hit.has_value());
+    CHECK(!place.world->sweep(*shape(ground(10)), {0, 0, 500}, {}, {0, 0, -300}, {}));
+
+    const Id crate = place.world->add(body(cube(10), {500, 0, 10}, Kind::Kinematic));
+    CHECK((place.world->touching_box({485, -5, 5}, {495, 5, 15}, {}) == std::vector<Id>{crate}));
+    CHECK((place.world->touching_box({485, -5, -5}, {495, 5, 15}, {}) == std::vector<Id>{std::min(floor, crate), std::max(floor, crate)}));
+    CHECK(place.world->touching_box({470, -5, 5}, {480, 5, 15}, {}).empty());
+    CHECK((place.world->touching(*stick, {450, 0, 10}, {}, {}) == std::vector<Id>{crate}));
+    CHECK(place.world->touching(*stick, {450, 0, 20}, {0, 0, turn, turn}, {}).empty());
+    CHECK(place.world->touching(*stick, {450, 0, 10}, {}, {.ignored = {crate}}).empty());
+}
+
+// --- limits
+
+void limits() {
+    WorldSettings settings;
+    settings.bodies = 4;
+    Place place(settings);
+    const ShapePtr crate = cube(10);
+    std::vector<Id> ids;
+    for (int i = 0; i < 4; ++i) ids.push_back(place.world->add(body(crate, {static_cast<float>(i) * 100, 0, 0})));
+    CHECK(std::find(ids.begin(), ids.end(), 0) == ids.end());
+    CHECK(place.world->add(body(crate, {})) == 0);
+    CHECK(place.world->remove(ids[1]));
+    const Id again = place.world->add(body(crate, {}));
+    CHECK(again != 0 && again != ids[1] && !place.world->find(ids[1]));
+    for (const Id odd : {0u, ~0u, 1u << 31, 5000u, 0x80000001u}) CHECK(!place.world->find(odd) && !place.world->remove(odd));
+    CHECK(place.world->add(body(shape(ground(10)), {})) == 0);
+    CHECK(place.world->add(body(nullptr, {})) == 0);
+    // it holds the shape as long as a body has it
+    std::weak_ptr<const Shape> known;
+    {
+        const ShapePtr last = cube(5);
+        known = last;
+        place.world->set_shape(again, last);
+    }
+    CHECK(!known.expired());
+    place.world->remove(again);
+    CHECK(known.expired());
+
+    // who leaves the world is gone
+    BodySettings away = body(crate, {3.99e6f, 0, 0});
+    away.velocity = {4000, 0, 0};
+    away.damping = 0;
+    const Id lost = place.world->add(away);
+    CHECK(lost != 0);
+    place.world->tune(Tuning::GravityZ, 0);
+    place.run(4);
+    CHECK(place.last[lost].change == State::Change::Lost && !place.world->find(lost));
+    CHECK(place.world->bodies() == 3);
+    CHECK(!is_usable(Vector{kNaN, 0, 0}) && !is_usable(Vector{0, 5e6f, 0}) && is_usable(Vector{0, -3e6f, 1}));
+    CHECK(!is_usable(Rotation{0, 0, 0, 0}) && !is_usable(Rotation{kNaN, 0, 0, 1}) && is_usable(Rotation{}));
+
+    // far too many contacts: it says so and goes on
+    WorldSettings small;
+    small.bodies = 600;
+    Place crowd(small);
+    for (int i = 0; i < 600; ++i) crowd.world->add(body(crate, {static_cast<float>(i % 5), static_cast<float>(i % 7), static_cast<float>(i % 3)}));
+    for (int i = 0; i < 5; ++i) crowd.run(0.01);
+    CHECK(crowd.overflow);
+}
+
+// --- the same everywhere
+
+std::uint64_t hash(int threads) {
+    Place place({}, threads);
+    ShapeJob hills;
+    hills.kind = ShapeJob::Kind::Mesh;
+    hills.materials = {{}};
+    constexpr int kSide = 24;
+    for (int y = 0; y <= kSide; ++y) {
+        for (int x = 0; x <= kSide; ++x) {
+            hills.points.insert(hills.points.end(), {static_cast<float>(x * 50 - 600), static_cast<float>(y * 50 - 600), static_cast<float>((x * 7 + y * 13) % 11 * 4)});
+        }
+    }
+    for (int y = 0; y < kSide; ++y) {
+        for (int x = 0; x < kSide; ++x) {
+            const int a = y * (kSide + 1) + x, b = a + 1, c = a + kSide + 1, d = c + 1;
+            hills.triangles.insert(hills.triangles.end(), {a, b, d, a, d, c});
+        }
+    }
+    place.world->add(body(shape(hills), {}, Kind::Static));
+    ShapeJob wedge;
+    wedge.materials = {{}};
+    wedge.points = {-10, -10, -10, 10, -10, -10, 10, 10, -10, -10, 10, -10, -10, 0, 10, 10, 0, 10};
+    wedge.counts = {6};
+    const ShapePtr kinds[] = {cube(10), ball(9), shape(wedge)};
+    std::vector<Id> ids;
+    for (int i = 0; i < 300; ++i) {
+        BodySettings settings = body(kinds[i % 3], {static_cast<float>(i % 6 * 21), static_cast<float>(i / 6 % 6 * 21), 80 + static_cast<float>(i / 36 * 22)});
+        settings.velocity = {static_cast<float>(i % 5 * 20), 0, 0};
+        ids.push_back(place.world->add(settings));
+    }
+    const Id plate = place.world->add(body(box({-100, -100, -5}, {100, 100, 5}), {-200, 0, 50}, Kind::Kinematic));
+    std::uint64_t value = 1469598103934665603u;
+    const auto mix = [&value](const void *data, std::size_t size) {
+        for (std::size_t i = 0; i < size; ++i) value = (value ^ static_cast<const unsigned char *>(data)[i]) * 1099511628211u;
+    };
+    std::vector<State> states;
+    for (int tick = 0; tick < 300; ++tick) {
+        if (tick == 50) place.world->carry(plate, {200, 0, 90}, {0, 0, 0.3f, 0.95f}, 1.5f);
+        if (tick == 80) place.world->pull(ids[7], {.position = {0, 0, 300}, .rotation = Rotation{0.5f, 0.5f, 0.5f, 0.5f}, .max_force = 1e6f});
+        if (tick == 100) place.world->set_gravity(ids[20], Vector{0, 100, 100});
+        if (tick % 20 == 0) place.world->remove(ids[static_cast<std::size_t>(tick / 20 * 11)]);
+        place.world->step(kTick, 1);
+        place.world->moved(states);
+        for (const State &state : states) {
+            mix(&state.body, 4);
+            mix(&state.position, 12);
+            mix(&state.rotation, 16);
+            mix(&state.velocity, 12);
+        }
+        for (const Contact &contact : place.world->contacts()) {
+            mix(&contact.first, 8);
+            mix(&contact.position, 28);
+        }
+    }
+    return value;
+}
+
+constexpr std::uint64_t kHash = 0x51a4978eafdbf47a;  // another one after a change of Jolt or of what the test does
+
+void same() {
+    const std::uint64_t wanted = hash(0);
+    CHECK(hash(0) == wanted);
+    CHECK(hash(3) == wanted);
+    // what one computer calculates has to fit to another one: Linux, Windows and every processor
+    CHECK(wanted == kHash);
+    if (wanted != kHash) std::printf("  hash %016llx\n", static_cast<unsigned long long>(wanted));
+}
+
+// How long a step takes and when everything rests. Arguments: name of a tuning and its value, by turns.
+void bench(int count, char **arguments) {
+    for (const char *scene : {"pile", "towers", "spread"}) {
+        const std::string name = scene;
+        const int bodies = name == "pile" ? 2000 : 1000;
+        Place place({}, 3);
+        place.floor();
+        for (int i = 2; i + 1 < count; i += 2) place.world->tune(*find_tuning(arguments[i]), std::atof(arguments[i + 1]));
+        const ShapePtr crate = cube(16);
+        for (int i = 0; i < bodies; ++i) {
+            Vector at;
+            if (name == "pile") at = {static_cast<float>(i % 10 * 36 + i / 100 % 2 * 9), static_cast<float>(i / 10 % 10 * 36), 40 + static_cast<float>(i / 100 * 36)};
+            if (name == "towers") at = {static_cast<float>(i / 10 % 10 * 100), static_cast<float>(i / 100 * 100), 16 + static_cast<float>(i % 10 * 32)};
+            if (name == "spread") at = {static_cast<float>(i % 32 * 60 - 900), static_cast<float>(i / 32 * 60 - 900), 100};
+            place.world->add(body(crate, at));
+        }
+        double first = 0, most = 0, rest = -1;
+        int tick = 0;
+        for (; tick < 66 * 30 && rest < 0; ++tick) {
+            const auto start = Clock::now();
+            const Step step = place.world->step(kTick, 1);
+            const double time = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            if (tick < 200) first += time / 200;
+            most = std::max(most, time);
+            place.awake = step.awake;
+            if (step.awake == 0) rest = tick / 66.0;
+        }
+        std::printf("%-7s %d: %.2f ms for a step in the first 200, %.2f at most, ", scene, bodies, first, most);
+        if (rest >= 0) std::printf("rests after %.1f s\n", rest);
+        else std::printf("%u awake after 30 s\n", place.awake);
+        std::fflush(stdout);
+    }
+}
+
+// The memory of empty worlds.
+void memory() {
+    const auto used = [] {
+        long pages = 0, resident = 0;
+        if (std::FILE *file = std::fopen("/proc/self/statm", "r")) {
+            if (std::fscanf(file, "%ld %ld", &pages, &resident) != 2) resident = 0;
+            std::fclose(file);
+        }
+        return static_cast<double>(resident) * 4 / 1024;
+    };
+    Engine engine(0);
+    for (const std::uint32_t bodies : {64u, 1024u, 8192u, 65536u}) {
+        WorldSettings settings;
+        settings.bodies = bodies;
+        const double before = used();
+        const auto start = Clock::now();
+        const auto world = engine.open(settings);
+        world->add(body(ball(1), {}));
+        world->step(kTick, 1);
+        std::printf("a world for %u bodies: %.1f MiB, %.1f ms\n", bodies, used() - before, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    }
+}
+
+const std::pair<const char *, void (*)()> kTests[] = {
+    {"shapes", shapes}, {"fall", fall}, {"tower", tower}, {"velocity", velocity}, {"gravity", gravity}, {"lift", lift}, {"pull", pull}, {"properties", properties},
+    {"bounce", bounce}, {"fast", fast}, {"layers", layers}, {"rays", rays}, {"sweeps", sweeps}, {"limits", limits}, {"same", same},
+};
+
+}  // namespace
+
+int main(int count, char **arguments) {
+    const std::string wanted = count > 1 ? arguments[1] : "";
+    if (wanted == "--hash") {
+        std::printf("%016llx\n", static_cast<unsigned long long>(hash(0)));
+        return 0;
+    }
+    if (wanted == "--bench") {
+        bench(count, arguments);
+        memory();
+        return 0;
+    }
+    for (const auto &[name, test] : kTests) {
+        if (!wanted.empty() && wanted != name) continue;
+        const int before = failures;
+        const auto start = Clock::now();
+        test();
+        std::printf("%s %s (%.0f ms)\n", failures == before ? "ok    " : "FAILED", name, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+        std::fflush(stdout);
+    }
+    return failures == 0 ? 0 : 1;
+}

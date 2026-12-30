@@ -11,6 +11,13 @@ foreach(name INTERPROCEDURAL_OPTIMIZATION FLOATING_POINT_EXCEPTIONS_ENABLED GENE
 endforeach()
 set(CROSS_PLATFORM_DETERMINISTIC ${LUCID_PHYSICS_DETERMINISTIC} CACHE BOOL "" FORCE)
 
+# the sanitizers and fuzzers also want to know about wrong calls
+set(USE_ASSERTS OFF)
+if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
+    set(USE_ASSERTS ON)
+endif()
+set(USE_ASSERTS ${USE_ASSERTS} CACHE BOOL "" FORCE)
+
 FetchContent_Declare(jolt
     URL https://github.com/jrouwe/JoltPhysics/archive/refs/tags/v5.7.0.tar.gz
     URL_HASH SHA256=9a0a405f2375dc4bd9f72486c56e1cbc7794c6a62e42fc48fadea45dfc93dacc

@@ -51,7 +51,7 @@ Decided with the owner on 2026-12-30:
 Steps:
 
 - [x] Benchmark against the physics of the engine
-- [ ] Core: worlds, shapes, bodies, rays and sweeps, limits, fuzzer
+- [x] Core: worlds, shapes, bodies, rays and sweeps, limits, fuzzer. `lucid.physics`, nothing in Dreamwork uses it yet
 - [ ] Scenes of Dreamwork on it: ground of levels, displacements, props, holes, edits, loading and unloading by chunks
 - [ ] Lifts and doors with crates, stacks and a player, rising ground that pushes
 - [ ] Portals: `PhysicsSystem::SetSimCollideBodyVsBody` replaces the collision of two bodies, so a wall can be open only inside of the frame. Stacks across a portal first, they are the hard case
@@ -71,5 +71,6 @@ Benchmark, boxes of 40 units on a flat floor, one thread, Ryzen 5900X, `dw-tests
 
 - The deterministic build gives the same bits on Linux and Windows ( Wine ), with SSE 4.2 and AVX2 and with any number of threads. AVX2 gains almost nothing, so SSE 4.2 is enough.
 - Contacts above the limit of a world are dropped and things fall through the floor: the limits have to be high and reported.
-- 2000 boxes in one pile were still awake after 18 s, and one tower of ten in every hundred boxes too. Look at the sleeping rules in the core.
-- Removing a body wakes nobody, holes and edits have to wake what is around them.
+- Things rest below 2 units/s, Jolt has 1.2: then all towers of ten rest, after 6 s. 2000 boxes in one pile need 16 s with every setting that was tried.
+- Jolt wakes nobody when a body is removed or changed, the core does.
+- A shape that only touches something has no clear normal for a sweep. The core makes the shape 0.004 units smaller and gives the fraction of the real one.

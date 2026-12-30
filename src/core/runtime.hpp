@@ -6,6 +6,7 @@
 #include "dns.hpp"
 #include "files.hpp"
 #include "image.hpp"
+#include "physics.hpp"
 #include "shader.hpp"
 #include "threads.hpp"
 
@@ -91,6 +92,7 @@ struct Event {
     std::shared_ptr<dns::Reply> dns{};  // Result of query_dns and lookup_dns
     audio::SoundPtr sound{};     // Result of decode_audio
     std::optional<audio::Trace> trace{};  // Result of trace_audio
+    physics::ShapePtr shape{};   // Result of build_shape
     std::size_t held = 0;        // Result of a job: its share of Limits::memory
     bool binary = false;         // Message
     std::shared_ptr<Incoming> request{};  // Request
@@ -163,6 +165,8 @@ struct Limits {
     // Sounds: scenes at once with their voices, traces that run, meshes, triangles and bytes of decoded sounds.
     std::size_t scenes = 64, voices = 65536, traces = 1u << 20, meshes = 1u << 20;
     std::size_t triangles = static_cast<std::size_t>(-1), sounds = static_cast<std::size_t>(-1);
+    // Physics: worlds at once, bodies that all of them can have together, bytes of shapes that are in use.
+    std::size_t worlds = 64, bodies = 1u << 19, shapes = static_cast<std::size_t>(-1);
 };
 
 class Http;
@@ -270,6 +274,18 @@ public:
     enum class Part : std::uint8_t { Scene, Voice, Trace, Mesh };
     audio::Engine *find_audio(Part part, Id id) const;
 
+    // Answered by one Result event, after that its id is the shape. 0 like run().
+    Id build_shape(physics::ShapeJob job);
+    // Right now. 0 and what is wrong if it fails.
+    Id make_shape(const physics::ShapeJob &job, std::string &error);
+    physics::ShapePtr find_shape(Id shape) const;
+    // Bodies that have it keep it.
+    bool free_shape(Id shape);
+    // 0 if there are too many worlds or bodies.
+    Id open_world(const physics::WorldSettings &settings);
+    bool close_world(Id world);
+    physics::World *find_world(Id world) const;
+
     std::optional<Event> poll();
 
 private:
@@ -303,6 +319,8 @@ private:
     void remove_member(Id id);
     // The event of something with sound is about to be given to Lua.
     void on_audio(Event &event);
+    // Takes a new shape and counts it, `false` if there is no room.
+    bool keep_shape(Id id, physics::ShapePtr shape);
     // `body` fills the Result event.
     Id start(std::size_t input, std::function<void(Event &event, const Workers::Stop &stop)> body);
     void post(Task task);
@@ -349,6 +367,17 @@ private:
     std::size_t triangles_ = 0;
     std::unordered_map<Id, audio::SoundPtr> sounds_;
     std::size_t sound_size_ = 0;
+
+    // Shapes of worlds that close go too, so this has to be there longer. Shared with the shapes.
+    std::shared_ptr<std::atomic<std::size_t>> shape_size_ = std::make_shared<std::atomic<std::size_t>>(0);
+    std::unordered_map<Id, physics::ShapePtr> shapes_;
+    struct Place {
+        std::unique_ptr<physics::World> world;
+        std::size_t bodies = 0;  // its share of Limits::bodies
+    };
+    std::unique_ptr<physics::Engine> physics_;  // before the worlds, they need it to the end
+    std::unordered_map<Id, Place> worlds_;
+    std::size_t world_bodies_ = 0;
 
     // loop thread
     std::unordered_map<Id, Socket *> sockets_;

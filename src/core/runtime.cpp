@@ -192,6 +192,11 @@ std::optional<Event> Runtime::poll() {
             results_ -= event.held;
             lookups_.erase(event.id);
             if (known_.erase(event.id) == 0) continue;
+            if (event.shape != nullptr && !keep_shape(event.id, event.shape)) {
+                event.shape = nullptr;
+                event.failed = true;
+                event.data = "physics: too many shapes";
+            }
             on_audio(event);
             return event;
         }
@@ -572,7 +577,7 @@ Id Runtime::start(std::size_t input, std::function<void(Event &event, const Work
             Event event{Event::Type::Result};
             event.id = id;
             body(event, stop);
-            event.held = event.data.size() + (event.sound == nullptr ? 0 : event.sound->size()) + kJobSize;
+            event.held = event.data.size() + (event.sound == nullptr ? 0 : event.sound->size()) + (event.shape == nullptr ? 0 : event.shape->size()) + kJobSize;
             results_ += event.held;
             waiting_ -= size;
             emit(std::move(event));

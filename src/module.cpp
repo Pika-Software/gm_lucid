@@ -36,13 +36,15 @@ constexpr int kVersion = 5;
 // Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
 // the player does not. Only the launch option takes the limits away, nothing that Lua can do.
 constexpr Limits kClientLimits{512u * 1024 * 1024, 1024u * 1024 * 1024, 64u * 1024 * 1024, 512u * 1024 * 1024, 120000, true, 256,
-                                 4, 1024, 4096, 65536, 2u << 20, 512u * 1024 * 1024};
+                                 4, 1024, 4096, 65536, 2u << 20, 512u * 1024 * 1024,
+                                 4, 32768, 512u * 1024 * 1024};
 #endif
 
 // What the functions of one Lua state share.
 struct State {
     Runtime runtime;
     checksum::Crc crc;
+    std::vector<physics::State> states;  // only to keep its memory
 };
 
 // Leaked on purpose: a thread that still runs when the process exits without gmod13_close must not meet a destroyed map.
@@ -152,6 +154,11 @@ int poll(lua_State *L) {
         if (event->trace) {
             for (const float value : *event->trace) lua_pushnumber(L, value);
             return 2 + static_cast<int>(event->trace->size());
+        }
+        if (event->shape != nullptr) {
+            lua_pushnumber(L, event->shape->volume());
+            lua_pushnumber(L, event->shape->radius());
+            return 4;
         }
         if (event->dns != nullptr) return push_dns(L, *event->dns);
         if (event->sound != nullptr) {
@@ -894,6 +901,420 @@ int audio_render(lua_State *L) {
     return 1;
 }
 
+// --- physics
+
+physics::Vector check_place(lua_State *L, int index, const char *name) {
+    const audio::Vector value = check_vector(L, index, name);
+    const physics::Vector out{value.x, value.y, value.z};
+    if (!physics::is_usable(out)) throw Fault(std::string(name) + " is not usable");
+    return out;
+}
+
+physics::Vector check_strength(lua_State *L, int index, const char *name) {
+    const audio::Vector value = check_vector(L, index, name);
+    const physics::Vector out{value.x, value.y, value.z};
+    if (!physics::is_strength(out)) throw Fault(std::string(name) + " is not usable");
+    return out;
+}
+
+// w, x, y, z
+physics::Rotation check_rotation(lua_State *L, int index) {
+    physics::Rotation out;
+    out.w = static_cast<float>(check_number(L, index, "rotation"));
+    out.x = static_cast<float>(check_number(L, index + 1, "rotation"));
+    out.y = static_cast<float>(check_number(L, index + 2, "rotation"));
+    out.z = static_cast<float>(check_number(L, index + 3, "rotation"));
+    if (!physics::is_usable(out)) throw Fault("rotation is not usable");
+    return out;
+}
+
+// The bit library of Lua makes signed integers.
+std::uint32_t check_bits(lua_State *L, int index, const char *name) {
+    return static_cast<std::uint32_t>(static_cast<std::int64_t>(check_integer(L, index, name, -2147483648.0, 4294967295.0)));
+}
+
+physics::ShapeJob check_shape(lua_State *L) {
+    using Kind = physics::ShapeJob::Kind;
+    if (lua_type(L, 1) != Table) throw Fault("options must be a table");
+    lua_settop(L, 1);
+    physics::ShapeJob job;
+    option(L, "kind", [&](const char *name) {
+        const auto text = check_string(L, -1, name);
+        if (text == "hulls") job.kind = Kind::Hulls;
+        else if (text == "mesh") job.kind = Kind::Mesh;
+        else if (text == "sphere") job.kind = Kind::Sphere;
+        else if (text == "capsule") job.kind = Kind::Capsule;
+        else throw Fault("kind must be hulls, mesh, sphere or capsule");
+    });
+    option(L, "radius", [&](const char *name) { job.radius = static_cast<float>(check_number(L, -1, name)); });
+    option(L, "height", [&](const char *name) { job.height = static_cast<float>(check_number(L, -1, name)); });
+    option(L, "points", [&](const char *name) { job.points = check_array<float>(L, -1, name); });
+    option(L, "counts", [&](const char *name) { job.counts = check_array<std::int32_t>(L, -1, name); });
+    option(L, "triangles", [&](const char *name) { job.triangles = check_array<std::int32_t>(L, -1, name); });
+    option(L, "surfaces", [&](const char *name) { job.surfaces = check_array<std::int32_t>(L, -1, name); });
+    // friction, elasticity and density of each one, its id is the place in the list from 0
+    option(L, "materials", [&](const char *name) {
+        const auto values = check_array<float>(L, -1, name);
+        if (values.size() % 3 != 0 || values.size() > 3 * 65536) throw Fault("materials must have 3 numbers for each one");
+        for (std::size_t i = 0; i < values.size(); i += 3) job.materials.push_back({static_cast<std::uint32_t>(i / 3), values[i], values[i + 1], values[i + 2]});
+    });
+    if (job.materials.empty()) job.materials.emplace_back();
+    return job;
+}
+
+// options -> shape, volume, radius or nil, error
+int physics_shape(lua_State *L) {
+    std::string error;
+    Runtime &runtime = self<State>(L).runtime;
+    const Id id = runtime.make_shape(check_shape(L), error);
+    if (id == 0) {
+        lua_pushnil(L);
+        push(L, error);
+        return 2;
+    }
+    const physics::ShapePtr shape = runtime.find_shape(id);
+    lua_pushnumber(L, id);
+    lua_pushnumber(L, shape->volume());
+    lua_pushnumber(L, shape->radius());
+    return 3;
+}
+
+int physics_run(lua_State *L) { return push_job(L, self<State>(L).runtime.build_shape(check_shape(L))); }
+
+int physics_free(lua_State *L) {
+    lua_pushboolean(L, self<State>(L).runtime.free_shape(check_id(L, 1, "shape")));
+    return 1;
+}
+
+// bodies?, gravity?
+int physics_open(lua_State *L) {
+    physics::WorldSettings settings;
+    if (!is_none(L, 1)) settings.bodies = static_cast<std::uint32_t>(check_integer(L, 1, "bodies", 1, 65536));
+    if (!is_none(L, 2)) settings.gravity = check_place(L, 2, "gravity");
+    return push_job(L, self<State>(L).runtime.open_world(settings));
+}
+
+int physics_close(lua_State *L) {
+    lua_pushboolean(L, self<State>(L).runtime.close_world(check_id(L, 1, "world")));
+    return 1;
+}
+
+physics::World &check_world(lua_State *L) {
+    physics::World *world = self<State>(L).runtime.find_world(check_id(L, 1, "world"));
+    if (world == nullptr) throw Fault("there is no such world");
+    return *world;
+}
+
+physics::ShapePtr check_shape_id(lua_State *L, int index) {
+    physics::ShapePtr shape = self<State>(L).runtime.find_shape(check_id(L, index, "shape"));
+    if (shape == nullptr) throw Fault("there is no such shape");
+    return shape;
+}
+
+// world, name, value
+int physics_tune(lua_State *L) {
+    physics::World &world = check_world(L);
+    const auto tuning = physics::find_tuning(check_string(L, 2, "name"));
+    if (!tuning) throw Fault("unknown name");
+    world.tune(*tuning, check_number(L, 3, "value"));
+    return 0;
+}
+
+// world, shape, kind, position, rotation, options? -> body, mass
+int physics_add(lua_State *L) {
+    physics::World &world = check_world(L);
+    physics::BodySettings settings;
+    settings.shape = check_shape_id(L, 2);
+    const auto kind = check_string(L, 3, "kind");
+    if (kind == "static") settings.kind = physics::Kind::Static;
+    else if (kind == "kinematic") settings.kind = physics::Kind::Kinematic;
+    else if (kind == "dynamic") settings.kind = physics::Kind::Dynamic;
+    else throw Fault("kind must be static, kinematic or dynamic");
+    if (settings.kind == physics::Kind::Dynamic && !settings.shape->solid()) throw Fault("a mesh can not be dynamic");
+    settings.position = check_place(L, 4, "position");
+    settings.rotation = check_rotation(L, 7);
+    if (!is_none(L, 11)) {
+        if (lua_type(L, 11) != Table) throw Fault("options must be a table");
+        lua_settop(L, 11);
+        const auto number = [&](const char *key, float &out) {
+            option(L, key, [&](const char *name) {
+                out = static_cast<float>(check_number(L, -1, name));
+                if (!std::isfinite(out)) throw Fault(std::string(name) + " must be finite");
+            }, 11);
+        };
+        const auto bits = [&](const char *key, std::uint32_t &out) { option(L, key, [&](const char *name) { out = check_bits(L, -1, name); }, 11); };
+        const auto flag = [&](const char *key, bool &out) { option(L, key, [&](const char *) { out = lua_toboolean(L, -1) != 0; }, 11); };
+        number("mass", settings.mass);
+        number("friction", settings.friction);
+        number("elasticity", settings.elasticity);
+        number("damping", settings.damping);
+        number("turn_damping", settings.turn_damping);
+        number("max_speed", settings.max_speed);
+        number("max_spin", settings.max_spin);
+        bits("contents", settings.contents);
+        bits("layers", settings.layers);
+        bits("mask", settings.mask);
+        bits("group", settings.group);
+        flag("fast", settings.fast);
+        flag("asleep", settings.asleep);
+    }
+    const Id body = world.add(settings);
+    if (body == 0) return 0;
+    lua_pushnumber(L, body);
+    lua_pushnumber(L, world.mass(body));
+    return 2;
+}
+
+// Whether there is such a body and it can do it, for all functions that change one.
+template <typename Use>
+int use_body(lua_State *L, Use use) {
+    physics::World &world = check_world(L);
+    lua_pushboolean(L, use(world, check_id(L, 2, "body")));
+    return 1;
+}
+
+int physics_remove(lua_State *L) {
+    return use_body(L, [](physics::World &world, Id body) { return world.remove(body); });
+}
+
+// world, body, name, value
+int physics_set(lua_State *L) {
+    const auto property = physics::find_property(check_string(L, 3, "name"));
+    if (!property) throw Fault("unknown property");
+    double value = check_property(L, 4, "value");
+    // the bit library of Lua makes signed integers
+    if (*property == physics::Property::Contents || *property == physics::Property::Group) value = check_bits(L, 4, "value");
+    return use_body(L, [&](physics::World &world, Id body) { return world.set(body, *property, value); });
+}
+
+int physics_set_shape(lua_State *L) {
+    return use_body(L, [&](physics::World &world, Id body) { return world.set_shape(body, check_shape_id(L, 3)); });
+}
+
+// world, body, position, rotation
+int physics_place(lua_State *L) {
+    return use_body(L, [&](physics::World &world, Id body) { return world.place(body, check_place(L, 3, "position"), check_rotation(L, 6)); });
+}
+
+// world, body, position, rotation, seconds
+int physics_carry(lua_State *L) {
+    return use_body(L, [&](physics::World &world, Id body) {
+        return world.carry(body, check_place(L, 3, "position"), check_rotation(L, 6), static_cast<float>(check_number(L, 10, "seconds")));
+    });
+}
+
+// world, body, x, y, z
+int physics_velocity(lua_State *L) {
+    return use_body(L, [&](physics::World &world, Id body) { return world.set_velocity(body, check_place(L, 3, "velocity")); });
+}
+
+int physics_spin(lua_State *L) {
+    return use_body(L, [&](physics::World &world, Id body) { return world.set_spin(body, check_place(L, 3, "spin")); });
+}
+
+std::optional<physics::Vector> maybe_place(lua_State *L, int index, const char *name) {
+    return is_none(L, index) ? std::nullopt : std::optional<physics::Vector>(check_place(L, index, name));
+}
+
+// world, body, impulse, position?
+int physics_push(lua_State *L) {
+    return use_body(L, [&](physics::World &world, Id body) { return world.push(body, check_strength(L, 3, "impulse"), maybe_place(L, 6, "position")); });
+}
+
+// world, body, force, position?
+int physics_force(lua_State *L) {
+    return use_body(L, [&](physics::World &world, Id body) { return world.force(body, check_strength(L, 3, "force"), maybe_place(L, 6, "position")); });
+}
+
+// world, body, gravity?
+int physics_gravity(lua_State *L) {
+    return use_body(L, [&](physics::World &world, Id body) { return world.set_gravity(body, maybe_place(L, 3, "gravity")); });
+}
+
+// world, body, position, max_speed, max_spin, max_force, rotation?
+int physics_pull(lua_State *L) {
+    physics::Target target;
+    target.position = check_place(L, 3, "position");
+    const auto positive = [&](int index, const char *name) {
+        const double value = check_number(L, index, name);
+        if (!(value >= 0)) throw Fault(std::string(name) + " must not be negative");
+        return static_cast<float>(std::min(value, 1e12));
+    };
+    target.max_speed = positive(6, "max_speed");
+    target.max_spin = positive(7, "max_spin");
+    target.max_force = positive(8, "max_force");
+    if (!is_none(L, 9)) target.rotation = check_rotation(L, 9);
+    return use_body(L, [&](physics::World &world, Id body) { return world.pull(body, target); });
+}
+
+int physics_release(lua_State *L) {
+    return use_body(L, [](physics::World &world, Id body) { return world.release(body); });
+}
+
+int physics_wake(lua_State *L) {
+    return use_body(L, [](physics::World &world, Id body) { return world.wake(body); });
+}
+
+int physics_sleep(lua_State *L) {
+    return use_body(L, [](physics::World &world, Id body) { return world.sleep(body); });
+}
+
+// world, mins, maxs
+int physics_wake_box(lua_State *L) {
+    check_world(L).wake(check_place(L, 2, "mins"), check_place(L, 5, "maxs"));
+    return 0;
+}
+
+// position, rotation, velocity, spin
+constexpr int kStateNumbers = 13;
+std::array<float, kStateNumbers> numbers_of(const physics::State &state) {
+    return {state.position.x, state.position.y, state.position.z, state.rotation.w, state.rotation.x, state.rotation.y, state.rotation.z,
+            state.velocity.x, state.velocity.y, state.velocity.z, state.spin.x,     state.spin.y,     state.spin.z};
+}
+
+// world, body -> 13 numbers, whether it moves
+int physics_find(lua_State *L) {
+    const auto state = check_world(L).find(check_id(L, 2, "body"));
+    if (!state) return 0;
+    for (const float value : numbers_of(*state)) lua_pushnumber(L, value);
+    lua_pushboolean(L, state->change == physics::State::Change::Moved);
+    return kStateNumbers + 1;
+}
+
+int physics_mass(lua_State *L) {
+    lua_pushnumber(L, check_world(L).mass(check_id(L, 2, "body")));
+    return 1;
+}
+
+int physics_count(lua_State *L) {
+    lua_pushnumber(L, static_cast<double>(check_world(L).bodies()));
+    return 1;
+}
+
+// world, seconds, parts? -> awake, overflow
+int physics_step(lua_State *L) {
+    physics::World &world = check_world(L);
+    const double seconds = check_number(L, 2, "seconds");
+    if (!(seconds > 0 && seconds <= 1)) throw Fault("seconds must be more than 0 and not more than 1");
+    const physics::Step step = world.step(static_cast<float>(seconds), is_none(L, 3) ? 1 : static_cast<int>(check_integer(L, 3, "parts", 1, 32)));
+    lua_pushnumber(L, step.awake);
+    lua_pushboolean(L, step.overflow);
+    return 2;
+}
+
+// Fills the table at 2, the caller keeps it: a new one for every step would only be garbage.
+struct Filler {
+    explicit Filler(lua_State *state) : L(state) {
+        if (lua_type(L, 2) != Table) throw Fault("numbers must be a table");
+    }
+    void add(double value) {
+        lua_pushnumber(L, value);
+        lua_rawseti(L, 2, ++count);
+    }
+    lua_State *L;
+    int count = 0;
+};
+
+// world, numbers -> how many bodies. 15 numbers for each: body, 0 moves, 1 rests, 2 lost, then the ones of find()
+int physics_moved(lua_State *L) {
+    const physics::World &world = check_world(L);
+    Filler out(L);
+    std::vector<physics::State> &states = self<State>(L).states;
+    world.moved(states);
+    for (const physics::State &state : states) {
+        out.add(state.body);
+        out.add(static_cast<double>(state.change));
+        for (const float value : numbers_of(state)) out.add(value);
+    }
+    lua_pushnumber(L, static_cast<double>(states.size()));
+    return 1;
+}
+
+// world, numbers -> how many contacts. 9 numbers for each: first, second, position, normal, speed
+int physics_contacts(lua_State *L) {
+    const physics::World &world = check_world(L);
+    Filler out(L);
+    for (const physics::Contact &contact : world.contacts()) {
+        out.add(contact.first);
+        out.add(contact.second);
+        for (const float value : {contact.position.x, contact.position.y, contact.position.z, contact.normal.x, contact.normal.y, contact.normal.z, contact.speed}) out.add(value);
+    }
+    lua_pushnumber(L, static_cast<double>(world.contacts().size()));
+    return 1;
+}
+
+// mask?, ignored? ( a body or a list )
+physics::Filter check_filter(lua_State *L, int index) {
+    physics::Filter filter;
+    if (!is_none(L, index)) filter.mask = check_bits(L, index, "mask");
+    if (lua_type(L, index + 1) == Table) {
+        lua_settop(L, index + 1);
+        const std::size_t size = lua_objlen(L, index + 1);
+        for (std::size_t i = 1; i <= size; ++i) {
+            lua_rawgeti(L, index + 1, static_cast<int>(i));
+            filter.ignored.push_back(check_id(L, index + 2, "ignored"));
+            lua_settop(L, index + 1);
+        }
+    } else if (!is_none(L, index + 1)) {
+        filter.ignored.push_back(check_id(L, index + 1, "ignored"));
+    }
+    return filter;
+}
+
+// fraction, body, position, normal, depth, material, part or nothing
+int push_hit(lua_State *L, const std::optional<physics::Hit> &hit) {
+    if (!hit) return 0;
+    lua_pushnumber(L, hit->fraction);
+    lua_pushnumber(L, hit->body);
+    for (const float value : {hit->position.x, hit->position.y, hit->position.z, hit->normal.x, hit->normal.y, hit->normal.z, hit->depth}) lua_pushnumber(L, value);
+    lua_pushnumber(L, hit->material);
+    lua_pushnumber(L, hit->part);
+    return 11;
+}
+
+int push_bodies(lua_State *L, const std::vector<Id> &bodies) {
+    lua_createtable(L, static_cast<int>(bodies.size()), 0);
+    for (std::size_t i = 0; i < bodies.size(); ++i) {
+        lua_pushnumber(L, bodies[i]);
+        lua_rawseti(L, -2, static_cast<int>(i + 1));
+    }
+    return 1;
+}
+
+// world, from, way, mask?, ignored?
+int physics_ray(lua_State *L) {
+    const physics::World &world = check_world(L);
+    return push_hit(L, world.ray(check_place(L, 2, "from"), check_place(L, 5, "way"), check_filter(L, 8)));
+}
+
+// world, shape, from, rotation, way, mask?, ignored?
+int physics_sweep(lua_State *L) {
+    const physics::World &world = check_world(L);
+    const physics::ShapePtr shape = check_shape_id(L, 2);
+    if (!shape->solid()) throw Fault("a mesh can not be moved");
+    return push_hit(L, world.sweep(*shape, check_place(L, 3, "from"), check_rotation(L, 6), check_place(L, 10, "way"), check_filter(L, 13)));
+}
+
+// world, mins, maxs, from, way, mask?, ignored?
+int physics_sweep_box(lua_State *L) {
+    const physics::World &world = check_world(L);
+    return push_hit(L, world.sweep_box(check_place(L, 2, "mins"), check_place(L, 5, "maxs"), check_place(L, 8, "from"), check_place(L, 11, "way"), check_filter(L, 14)));
+}
+
+// world, shape, position, rotation, mask?, ignored?
+int physics_touching(lua_State *L) {
+    const physics::World &world = check_world(L);
+    const physics::ShapePtr shape = check_shape_id(L, 2);
+    if (!shape->solid()) throw Fault("a mesh has no inside");
+    return push_bodies(L, world.touching(*shape, check_place(L, 3, "position"), check_rotation(L, 6), check_filter(L, 10)));
+}
+
+// world, mins, maxs, mask?, ignored?
+int physics_touching_box(lua_State *L) {
+    const physics::World &world = check_world(L);
+    return push_bodies(L, world.touching_box(check_place(L, 2, "mins"), check_place(L, 5, "maxs"), check_filter(L, 8)));
+}
+
 // operation, path, data or target?, offset?, length?
 files::Request check_file(lua_State *L) {
     using files::Operation;
@@ -1004,7 +1425,7 @@ int registry(lua_State *L) {
 }
 
 void push_library(lua_State *L, State *state) {
-    lua_createtable(L, 0, 17);
+    lua_createtable(L, 0, 18);
     lua_pushnumber(L, kVersion);
     lua_setfield(L, -2, "version");
     set_function<poll>(L, "poll", state);
@@ -1046,6 +1467,42 @@ void push_library(lua_State *L, State *state) {
     set_function<audio_trace>(L, "trace", state);
     set_function<audio_render>(L, "render", state);
     lua_setfield(L, -2, "audio");
+
+    lua_createtable(L, 0, 33);
+    set_function<physics_shape>(L, "shape", state);
+    set_function<physics_run>(L, "run", state);
+    set_function<physics_free>(L, "free", state);
+    set_function<physics_open>(L, "open", state);
+    set_function<physics_close>(L, "close", state);
+    set_function<physics_tune>(L, "tune", state);
+    set_function<physics_add>(L, "add", state);
+    set_function<physics_remove>(L, "remove", state);
+    set_function<physics_set>(L, "set", state);
+    set_function<physics_set_shape>(L, "set_shape", state);
+    set_function<physics_place>(L, "place", state);
+    set_function<physics_carry>(L, "carry", state);
+    set_function<physics_velocity>(L, "velocity", state);
+    set_function<physics_spin>(L, "spin", state);
+    set_function<physics_push>(L, "push", state);
+    set_function<physics_force>(L, "force", state);
+    set_function<physics_gravity>(L, "gravity", state);
+    set_function<physics_pull>(L, "pull", state);
+    set_function<physics_release>(L, "release", state);
+    set_function<physics_wake>(L, "wake", state);
+    set_function<physics_sleep>(L, "sleep", state);
+    set_function<physics_wake_box>(L, "wake_box", state);
+    set_function<physics_find>(L, "find", state);
+    set_function<physics_mass>(L, "mass", state);
+    set_function<physics_count>(L, "count", state);
+    set_function<physics_step>(L, "step", state);
+    set_function<physics_moved>(L, "moved", state);
+    set_function<physics_contacts>(L, "contacts", state);
+    set_function<physics_ray>(L, "ray", state);
+    set_function<physics_sweep>(L, "sweep", state);
+    set_function<physics_sweep_box>(L, "sweep_box", state);
+    set_function<physics_touching>(L, "touching", state);
+    set_function<physics_touching_box>(L, "touching_box", state);
+    lua_setfield(L, -2, "physics");
 
     // only if its library is there
     if (shader::available()) {

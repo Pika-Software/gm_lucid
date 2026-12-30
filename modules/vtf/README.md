@@ -4,9 +4,12 @@ Texture converter for Garry's Mod: **VTF, PNG, JPEG, GIF and WebP** to each othe
 with its own BC1 (DXT1) / BC3 (DXT5) encoder. Built as `texconv.wasm` for GMod's CEF (Chromium 86 feature set) and used by
 [DreamWork](https://github.com/Pika-Software/dreamwork) as the `vtf` worklet behind `std.Image`.
 
+The code is `src/core/image*.cpp` of lucid, the native module runs the same. PNG, GIF and JPEG are read by [Wuffs](https://github.com/google/wuffs),
+JPEG is written by [stb](https://github.com/nothings/stb), WebP is [libwebp](https://chromium.googlesource.com/webm/libwebp), VTF, DXT blocks and the writers of PNG and GIF are its own.
+
 | Format | Decode                                                                                     | Encode                                                    |
 | ------ | ------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
-| VTF    | 7.0 - 7.5, RGBA/BGRA/ABGR/ARGB/RGB/BGR/BGRX, DXT1/5, every frame (largest mip, first face) | 7.2, those formats, mipmaps, every frame                  |
+| VTF    | 7.0 - 7.5, RGBA/BGRA/ABGR/ARGB/RGB/BGR/BGRX, DXT1/3/5, I8, IA88 and the 16-bit formats, every frame (largest mip, first face) | 7.2, those formats, mipmaps, every frame                  |
 | PNG    | every color type and depth (16-bit is reduced to 8)                                        | RGBA8                                                     |
 | JPEG   | baseline / progressive                                                                     | quality 1-100, alpha dropped                              |
 | GIF    | composited frames, delays, loop count                                                      | per-frame 256 colour palette, transparency, delays, loops |

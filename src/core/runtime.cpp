@@ -531,6 +531,22 @@ Id Runtime::run_crypto(const crypto::Job &job) {
     });
 }
 
+Id Runtime::run_image(std::string_view data, std::string_view options) {
+    if (!fits(data.size() + options.size())) return 0;
+    struct Input {
+        std::string data, options;
+    };
+    auto input = std::make_shared<Input>(Input{std::string(data), std::string(options)});
+    return start(data.size() + options.size(), [this, input = std::move(input)](Event &event, const Workers::Stop &stop) {
+        image::Job job{input->data, input->options};
+        job.limit = std::min(job.limit, limits_.output);
+        job.stop = &stop;
+        image::Result result = image::convert(job);
+        event.failed = !result.error.empty();
+        event.data = std::move(event.failed ? result.error : result.output);
+    });
+}
+
 Id Runtime::run_shader(std::string_view request) {
     if (!fits(request.size())) return 0;
     return start(request.size(), [request = std::make_shared<std::string>(request)](Event &event, const Workers::Stop &stop) {

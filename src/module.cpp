@@ -219,6 +219,12 @@ int crypto_process(lua_State *L) {
 
 int crypto_run(lua_State *L) { return push_job(L, self<State>(L).runtime.run_crypto(check_crypto(L))); }
 
+// data, options
+int image_convert(lua_State *L) {
+    const auto data = check_string(L, 1, "data");
+    return push_job(L, self<State>(L).runtime.run_image(data, check_string(L, 2, "options")));
+}
+
 // request
 int shader_compile(lua_State *L) {
     return push_job(L, self<State>(L).runtime.run_shader(check_string(L, 1, "request")));
@@ -661,7 +667,7 @@ int registry(lua_State *L) {
 }
 
 void push_library(lua_State *L, State *state) {
-    lua_createtable(L, 0, 12);
+    lua_createtable(L, 0, 13);
     lua_pushnumber(L, kVersion);
     lua_setfield(L, -2, "version");
     set_function<poll>(L, "poll", state);
@@ -680,6 +686,10 @@ void push_library(lua_State *L, State *state) {
     set_function<crypto_process>(L, "process", state);
     set_function<crypto_run>(L, "run", state);
     lua_setfield(L, -2, "crypto");
+
+    lua_createtable(L, 0, 1);
+    set_function<image_convert>(L, "convert", state);
+    lua_setfield(L, -2, "image");
 
     // only if its library is there
     if (shader::available()) {

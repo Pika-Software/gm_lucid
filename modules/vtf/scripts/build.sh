@@ -1,8 +1,12 @@
-#!/usr/bin/env bash
-# Builds dist/texconv.wasm for Chromium 86. Run inside `nix develop`.
-set -euo pipefail
+#!/usr/bin/env sh
+# Builds dist/texconv.wasm for Chromium 86 in the shell of `nix develop .#wasm`.
+set -eu
+
 cd "$(dirname "$0")/.."
-cargo build --release --target wasm32-unknown-unknown
+export EM_CACHE="${EM_CACHE:-$PWD/build/emcache}"
 mkdir -p dist
-wasm-opt -O3 --mvp-features --enable-sign-ext --enable-nontrapping-float-to-int --enable-bulk-memory --enable-mutable-globals \
-  target/wasm32-unknown-unknown/release/texconv.wasm -o dist/texconv.wasm
+
+# the first time takes minutes: emscripten builds its libraries and liblzma tries out the compiler
+[ -f build/wasm/build.ninja ] || emcmake cmake -S . -B build/wasm -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/wasm --target texconv
+cp build/wasm/texconv.wasm dist/

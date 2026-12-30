@@ -3,6 +3,7 @@
 #include "codec.hpp"
 #include "crypto.hpp"
 #include "files.hpp"
+#include "image.hpp"
 #include "shader.hpp"
 #include "threads.hpp"
 
@@ -198,6 +199,8 @@ public:
     Id run(codec::Job job, std::string_view data, std::string_view extra);
     // Of crypto::Job only the operation, the input and the values are used.
     Id run_crypto(const crypto::Job &job);
+    // `options` is the JSON of image::Job.
+    Id run_image(std::string_view data, std::string_view options);
     Id run_shader(std::string_view request);
 
     // Nothing if the module is not in a game.

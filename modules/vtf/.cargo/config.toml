@@ -1,7 +1,0 @@
-# GMod's CEF is Chromium 86: MVP + sign-ext, saturating float-to-int, bulk memory, mutable globals.
-# std is rebuilt (-Z build-std) so it doesn't carry reference-types / multivalue from the prebuilt sysroot.
-[target.wasm32-unknown-unknown]
-rustflags = ["-C", "target-cpu=mvp", "-C", "target-feature=+sign-ext,+nontrapping-fptoint,+bulk-memory,+mutable-globals"]
-
-[unstable]
-build-std = ["std", "panic_abort"]

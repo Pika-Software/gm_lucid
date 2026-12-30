@@ -267,6 +267,8 @@ public:
     // Answered by one Result event, after that its id is the sound. 0 like run().
     Id decode_audio(std::string_view data);
     const audio::Sound *find_sound(Id sound) const;
+    // A sound of interleaved samples in this byte order, usable at once. 0 if there is no memory left for sounds.
+    Id create_sound(std::string_view samples, std::uint32_t rate, std::uint32_t channels);
     // Voices that play it go on.
     bool free_sound(Id sound);
     // A voice, a Close event tells its end. 0 if there are too many or no such sound or scene.

@@ -540,6 +540,14 @@ void runtime() {
     CHECK(wait(scene, Type::Ready)->data == "Null");
     CHECK(wait(voice, Type::Close)->data.empty() && runtime.find_audio(Part::Voice, voice) == nullptr);
 
+    // made from samples: 60000 bytes are the most here, like above
+    const std::string samples("\x01\x00\xFF\x7F\x00\x80\xFE\xFF", 8);
+    const Id made = runtime.create_sound(samples, 22050, 2);
+    CHECK(made != 0 && runtime.find_sound(made)->frames() == 2 && runtime.find_sound(made)->rate == 22050);
+    CHECK((runtime.find_sound(made)->samples == std::vector<std::int16_t>{1, 32767, -32768, -2}));
+    CHECK(runtime.create_sound(std::string(std::size_t{1} << 20, 'a'), 48000, 1) == 0);
+    CHECK(runtime.free_sound(made) && runtime.find_sound(made) == nullptr);
+
     const Id second = runtime.decode_audio(file);
     CHECK(!wait(second, Type::Result)->failed);
     VoiceSettings loop;

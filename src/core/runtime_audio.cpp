@@ -1,6 +1,7 @@
 #include "runtime.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <system_error>
 #include <utility>
 
@@ -66,6 +67,19 @@ Id Runtime::decode_audio(std::string_view data) {
         event.data = std::move(result.error);
         event.sound = std::move(result.sound);
     });
+}
+
+Id Runtime::create_sound(std::string_view samples, std::uint32_t rate, std::uint32_t channels) {
+    if (samples.size() > std::min(limits_.output, limits_.sounds - std::min(sound_size_, limits_.sounds))) return 0;
+    auto sound = std::make_shared<audio::Sound>();
+    sound->rate = rate;
+    sound->channels = channels;
+    sound->samples.resize(samples.size() / sizeof(std::int16_t));
+    if (!samples.empty()) std::memcpy(sound->samples.data(), samples.data(), sound->size());
+    const Id id = next_id_++;
+    sound_size_ += sound->size();
+    sounds_.emplace(id, std::move(sound));
+    return id;
 }
 
 const audio::Sound *Runtime::find_sound(Id sound) const {

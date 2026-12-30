@@ -31,7 +31,7 @@ namespace {
 using namespace lua;
 
 // The protocol of the `lucid` table. Raise it when Dreamwork has to know about a change.
-constexpr int kVersion = 12;
+constexpr int kVersion = 13;
 
 #if defined(LUCID_CLIENT)
 // Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
@@ -791,6 +791,23 @@ int audio_close(lua_State *L) {
 }
 
 int audio_decode(lua_State *L) { return push_job(L, self<State>(L).runtime.decode_audio(check_string(L, 1, "data"))); }
+
+// samples, rate, channels: int16, left and right by turns.
+int audio_create(lua_State *L) {
+    const std::string_view samples = check_string(L, 1, "samples");
+    const auto rate = static_cast<std::uint32_t>(check_integer(L, 2, "rate", 1000, 768000));
+    const auto channels = static_cast<std::uint32_t>(check_integer(L, 3, "channels", 1, 2));
+    if (samples.empty() || samples.size() % (channels * sizeof(std::int16_t)) != 0) throw Fault("samples: no whole number of frames");
+    return push_job(L, self<State>(L).runtime.create_sound(samples, rate, channels));
+}
+
+// sound: its samples as int16, nothing if it is gone.
+int audio_samples(lua_State *L) {
+    const audio::Sound *sound = self<State>(L).runtime.find_sound(check_id(L, 1, "sound"));
+    if (sound == nullptr) return 0;
+    push(L, {reinterpret_cast<const char *>(sound->samples.data()), sound->size()});
+    return 1;
+}
 
 int audio_free(lua_State *L) {
     lua_pushboolean(L, self<State>(L).runtime.free_sound(check_id(L, 1, "sound")));
@@ -1606,10 +1623,12 @@ void push_library(lua_State *L, State *state) {
     set_function<light_bake>(L, "bake", state);
     lua_setfield(L, -2, "light");
 
-    lua_createtable(L, 0, 16);
+    lua_createtable(L, 0, 18);
     set_function<audio_open>(L, "open", state);
     set_function<audio_close>(L, "close", state);
     set_function<audio_decode>(L, "decode", state);
+    set_function<audio_create>(L, "create", state);
+    set_function<audio_samples>(L, "samples", state);
     set_function<audio_free>(L, "free", state);
     set_function<audio_play>(L, "play", state);
     set_function<audio_set>(L, "set", state);

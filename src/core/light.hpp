@@ -23,13 +23,17 @@ struct Lamp {
     float constant = 0, linear = 0, quadratic = 0;
     float radius = 0;                            // it ends there, 0 for no limit
     float inner = 0, outer = 0, exponent = 1;    // cosines of a spot. The outer one of the sun is the sine of its spread
+    std::uint32_t style = 0;                     // lamps that can be switched have their own light, only the one of 0 has a sky and bounces
 };
-static_assert(sizeof(Lamp) == 17 * 4);
+static_assert(sizeof(Lamp) == 18 * 4);
 
 struct Sample {
     Vector position, normal;
 };
 static_assert(sizeof(Sample) == 6 * 4);
+
+// Surfaces with bumps have a light for the surface itself and one for each of 3 normals around it.
+constexpr std::size_t kMostNormals = 4;
 
 struct Options {
     std::uint32_t rays = 256;    // directions all around, half of them look away from a surface
@@ -63,10 +67,10 @@ public:
     void set_options(const Options &options);
     void update();  // after changes, before the next question
 
-    // The light of lamps and the sun, without anything that comes from walls or the sky.
-    void direct(const Sample *samples, std::size_t count, Vector *light) const;
-    // All light: lamps, the sun, the sky and what walls reflect.
-    void bake(const Sample *samples, std::size_t count, Vector *light);
+    // The light of a style. For 0 it is everything: lamps, the sun, the sky and what walls reflect, for the others only what comes straight
+    // from their lamps. Each place has a position and `normals` normals, the first one is the one of the surface. `light` gets a color for each.
+    void bake(const Vector *places, std::size_t count, std::size_t normals, std::uint32_t style, Vector *light);
+    void bake(const Sample *samples, std::size_t count, Vector *light) { bake(&samples->position, count, 1, 0, light); }
 
     // From another thread: `bake` ends early from now on, its results are worth nothing.
     void stop() { is_stopped_ = true; }
@@ -74,12 +78,13 @@ public:
     // The same for bytes from Lua, `false` if they are broken: nothing is changed then.
     // Changes are little endian numbers of 4 bytes, one record after the other. The first one is its kind:
     // 1: id, numbers of solid and sky triangles, 9 floats per solid one, 3 floats per solid one, 9 floats per sky one
-    // 2: number of lamps, `Lamp` for each
+    // 2: number of lamps, `Lamp` for each, they replace the ones before
     // 3: `Skybox`
     // 4: `Options`
     bool change(std::string_view records);
-    // A `Sample` for each pixel, `light` gets 3 floats for each.
-    bool bake(std::string_view samples, std::string &light);
+    // First the style and the number of normals as integers, then 3 floats for the position and each normal of every pixel. `light` gets
+    // 3 floats for each normal.
+    bool bake(std::string_view request, std::string &light);
 
     std::size_t size() const { return solids_.size(); }
     std::size_t patches() const { return patches_.size(); }
@@ -94,14 +99,14 @@ private:
     };
     bool sees_sky(const Vector &from, const Vector &direction) const;
     bool is_sky_free(const Vector &from, const Vector &direction) const;
-    Vector lamps_at(const Sample &sample) const;
+    void add_lamps(const Vector *place, std::size_t normals, std::uint32_t style, Vector *light) const;
     struct View {
         Vector position, normal, color;
         std::uint32_t kind = 0;
         bool is_big = false;
     };
-    Vector look_around(const Sample &sample, bool is_patch, std::vector<View> &views) const;
-    Vector reflected(const Vector &normal, const std::vector<std::uint32_t> &seen, std::size_t start) const;
+    void add_sky(const Vector *place, std::size_t normals, bool is_patch, std::vector<View> &views, Vector *light) const;
+    void add_bounces(const Vector *place, std::size_t normals, const std::uint32_t *seen, Vector *light) const;
     std::uint32_t patch_of(const View &view);
     void forget();
     void solve();

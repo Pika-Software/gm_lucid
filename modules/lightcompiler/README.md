@@ -18,7 +18,7 @@ One scene per instance, one call at a time:
 
 - `lc_alloc( size ) -> pointer`, `lc_free( pointer )`
 - `lc_change( data, size ) -> 0 | 1`: records that change the scene, see `Baker::change` in `src/core/light.hpp`. `1` for broken ones, nothing is changed then
-- `lc_bake( data, size ) -> 0 | 1`: 6 floats for each pixel ( position, normal ), the output has 3 floats for each ( linear red, green, blue )
+- `lc_bake( data, size ) -> 0 | 1`: a light style and the number of normals, then the position and the normals of each pixel. The output has 3 floats for each normal ( linear red, green, blue )
 - `lc_output_ptr()`, `lc_output_len()`: valid until the next `lc_bake`
 
 `bench/bench.cpp` measures rays per second.

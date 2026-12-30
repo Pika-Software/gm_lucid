@@ -331,12 +331,40 @@ void bytes() {
     put(all, 2u);
     CHECK(baker.change(all) && baker.size() == 1);
     std::string places, light;
+    put(places, 0u);
+    put(places, 1u);
     put(places, Sample{{100, 100, 0}, kUp});
     put(places, Sample{{100, 0, 100}, {0, 1, 0}});
     CHECK(baker.bake(places, light) && light.size() == 24);
     float value = 0;
     std::memcpy(&value, light.data(), 4);
     CHECK(value > 0 && value == light_at(baker, {100, 100, 0}));
+
+    // the four normals of a surface with bumps: the first one is as before, all of them see the same
+    std::string bumps;
+    put(bumps, 0u);
+    put(bumps, 4u);
+    const float side = std::sqrt(2.0f / 3), up = std::sqrt(1.0f / 3);
+    for (const Vector &vector : {Vector{100, 100, 0}, kUp, Vector{side, 0, up}, Vector{-side / 2, side * 0.8660254f, up}, Vector{-side / 2, -side * 0.8660254f, up}}) put(bumps, vector);
+    CHECK(baker.bake(bumps, light) && light.size() == 48);
+    float four[12] = {};
+    if (light.size() == 48) std::memcpy(four, light.data(), 48);
+    CHECK(four[0] == value);
+    // the lamp is at the side of x and y
+    CHECK(four[3] > four[9] && four[6] > four[9] && four[9] > 0);
+    // a lamp that can be switched is in its own light only
+    Lamp switched = point({100, 100, 100}, 10000);
+    switched.style = 32;
+    CHECK(baker.change(lamp_record({point({256, 256, 256}, 65536), switched})));
+    CHECK(light_at(baker, {100, 100, 0}) == value);
+    std::string styled;
+    put(styled, 32u);
+    put(styled, 1u);
+    put(styled, Sample{{100, 100, 0}, kUp});
+    CHECK(baker.bake(styled, light) && light.size() == 12);
+    float alone = 0;
+    std::memcpy(&alone, light.data(), 4);
+    NEAR(alone, 1, 0.002);
 
     // broken ones change nothing
     for (std::size_t size = 1; size < all.size(); size += 7) {
@@ -351,13 +379,13 @@ void bytes() {
     CHECK(!baker.change(with(16, std::numeric_limits<float>::quiet_NaN())) && !baker.change(with(16, std::numeric_limits<float>::infinity())) && !baker.change(with(16, 1e30f)));
     CHECK(!baker.change(std::string("\5\0\0\0", 4)) && !baker.change(std::string("\1\0\0\0\1\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff", 16)));
     CHECK(light_at(baker, {100, 100, 0}) == value && baker.size() == 1);
-    CHECK(!baker.bake(std::string(23, '\0'), light));
-    std::string wrong;
+    CHECK(!baker.bake(places.substr(0, places.size() - 1), light) && !baker.bake(places.substr(0, 7), light) && !baker.bake(std::string("\0\0\0\0\5\0\0\0", 8), light));
+    std::string wrong = places;
     put(wrong, Sample{{1, 2, std::numeric_limits<float>::quiet_NaN()}, kUp});
     CHECK(!baker.bake(wrong, light));
     // no triangles remove it
     CHECK(baker.change(record(3, {})) && baker.size() == 0);
-    CHECK(baker.bake("", light) && light.empty());
+    CHECK(baker.bake(places.substr(0, 8), light) && light.empty());
 }
 
 // The same light, whoever comes first.
@@ -370,6 +398,8 @@ void threads() {
     CHECK(baker.change(data));
     std::vector<std::string> jobs(24), results(24);
     for (std::size_t job = 0; job < jobs.size(); ++job) {
+        put(jobs[job], 0u);
+        put(jobs[job], 1u);
         for (int i = 0; i < 200; ++i) put(jobs[job], Sample{{static_cast<float>((i % 20) * 100 + 13), static_cast<float>(i / 20 * 90) + static_cast<float>(job) * 40 + 7, 0}, kUp});
     }
     std::vector<std::thread> workers;
@@ -408,8 +438,10 @@ void jobs() {
     event = wait(runtime.change_light(scene, "broken"));
     CHECK(event && event->failed && !event->data.empty());
     std::string places;
+    put(places, 0u);
+    put(places, 1u);
     for (int i = 0; i < 20000; ++i) put(places, Sample{{static_cast<float>(i % 500 + 5), static_cast<float>(i / 50 + 5), 0}, kUp});
-    event = wait(runtime.bake_light(scene, std::string_view(places).substr(0, 2400)));
+    event = wait(runtime.bake_light(scene, std::string_view(places).substr(0, 2408)));
     CHECK(event && !event->failed && event->data.size() == 1200);
     // changes while it is used, and closed in the middle: every job still has its answer
     std::vector<lucid::Id> ids;

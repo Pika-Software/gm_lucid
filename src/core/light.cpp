@@ -132,27 +132,30 @@ bool Baker::is_sky_free(const Vector &from, const Vector &direction) const {
     return !solids_.blocked(start, direction, skies_.cast(start, direction, kFar, hit) ? hit.distance : kFar);
 }
 
-Vector Baker::lamps_at(const Sample &sample) const {
-    const Vector &normal = sample.normal;
-    const Vector from = sample.position + normal * kOffset;
-    Vector sum;
+void Baker::add_lamps(const Vector *place, std::size_t normals, std::uint32_t style, Vector *light) const {
+    const Vector &normal = place[1];
+    const Vector from = place[0] + normal * kOffset;
+    // what is behind the surface lights none of its normals
+    const auto add = [&](const Vector &color, const Vector &direction) {
+        for (std::size_t i = 0; i < normals; ++i) light[i] = light[i] + color * std::max(dot(place[1 + i], direction), 0.0f);
+    };
     for (const Lamp &lamp : lamps_) {
-        if (lamp.kind == LampKind::Sky) continue;
+        if (lamp.kind == LampKind::Sky || lamp.style != style) continue;
         const float brightest = std::max({lamp.color.x, lamp.color.y, lamp.color.z});
         if (lamp.kind == LampKind::Sun) {
-            const float amount = -dot(normal, lamp.normal);
-            if (amount * brightest <= kWeakest) continue;
+            const Vector way = lamp.normal * -1;
+            if (dot(normal, way) <= 0 || brightest <= kWeakest) continue;
             const int needed = lamp.outer > 0 ? kSunSamples : 1;
             int seen = 0;
             for (int number = 0; number < needed; ++number) {
-                Vector direction = lamp.normal * -1;
+                Vector direction = way;
                 if (number > 0) {
                     direction = direction + in_sphere(number) * lamp.outer;
                     direction = direction * (1 / std::sqrt(dot(direction, direction)));
                 }
                 seen += sees_sky(from, direction);
             }
-            sum = sum + lamp.color * (amount * static_cast<float>(seen) / static_cast<float>(needed));
+            if (seen > 0) add(lamp.color * (static_cast<float>(seen) / static_cast<float>(needed)), way);
             continue;
         }
         const Vector way = lamp.origin - from;
@@ -160,19 +163,13 @@ Vector Baker::lamps_at(const Sample &sample) const {
         const float distance = std::sqrt(square);
         if (distance <= 0) continue;
         const Vector direction = way * (1 / distance);
-        const float angle = dot(normal, direction);
-        if (angle <= 0) continue;
-        const float amount = angle * strength(lamp, square, distance, direction);
+        if (dot(normal, direction) <= 0) continue;
+        const float amount = strength(lamp, square, distance, direction);
         if (amount * brightest <= kWeakest) continue;
         // a lamp that is a surface lies in its wall
         const float end = lamp.kind == LampKind::Surface ? distance - kOffset / std::max(-dot(direction, lamp.normal), 0.05f) : distance;
-        if (!solids_.blocked(from, direction, end)) sum = sum + lamp.color * amount;
+        if (!solids_.blocked(from, direction, end)) add(lamp.color * amount, direction);
     }
-    return sum;
-}
-
-void Baker::direct(const Sample *samples, std::size_t count, Vector *light) const {
-    for (std::size_t i = 0; i < count; ++i) light[i] = lamps_at(samples[i]);
 }
 
 std::uint32_t Baker::patch_of(const View &view) {
@@ -193,22 +190,47 @@ std::uint32_t Baker::patch_of(const View &view) {
     return found->second;
 }
 
+namespace {
+
+// How much of the light from every direction counts for each normal. The surface hides one half of the sphere, so a tilted normal is compared
+// with the part of its own half that is left, like `vrad` does.
+struct Shares {
+    float all = 0;
+    std::uint32_t count = 0, counts[kMostNormals] = {};
+    void add(const Vector *place, std::size_t normals, const Vector &direction, float amount, float (&amounts)[kMostNormals]) {
+        all += amount;
+        ++count;
+        amounts[0] = amount;
+        counts[0] = count;
+        for (std::size_t i = 1; i < normals; ++i) {
+            amounts[i] = std::max(dot(place[1 + i], direction), 0.0f);
+            counts[i] += amounts[i] > 0;
+        }
+    }
+    float of(std::size_t normal) const { return counts[normal] == 0 ? 0 : static_cast<float>(count) / (all * static_cast<float>(counts[normal])); }
+};
+
+}  // namespace
+
 // Light of the sky, and what is seen in every direction.
-Vector Baker::look_around(const Sample &sample, bool is_patch, std::vector<View> &views) const {
+void Baker::add_sky(const Vector *place, std::size_t normals, bool is_patch, std::vector<View> &views, Vector *light) const {
     Vector sky;
     for (const Lamp &lamp : lamps_) {
-        if (lamp.kind == LampKind::Sky) sky = sky + lamp.color;
+        if (lamp.kind == LampKind::Sky && lamp.style == 0) sky = sky + lamp.color;
     }
-    const Vector from = sample.position + sample.normal * kOffset;
-    float visible = 0, all = 0;
+    const Vector from = place[0] + place[1] * kOffset;
+    float visible[kMostNormals] = {}, amounts[kMostNormals];
+    Shares shares;
     for (const Vector &direction : directions_) {
-        const float amount = dot(sample.normal, direction);
+        const float amount = dot(place[1], direction);
         if (amount <= kLowest) continue;
-        all += amount;
+        shares.add(place, normals, direction, amount, amounts);
         Hit end, hit;
         const bool is_open = skies_.cast(from, direction, kFar, end);
         if (!solids_.cast(from, direction, is_open ? end.distance : kFar, hit)) {
-            if (is_open && is_sky_free(from, direction)) visible += amount;
+            if (is_open && is_sky_free(from, direction)) {
+                for (std::size_t i = 0; i < normals; ++i) visible[i] += amounts[i];
+            }
             views.emplace_back().kind = kNone;
             continue;
         }
@@ -220,24 +242,24 @@ Vector Baker::look_around(const Sample &sample, bool is_patch, std::vector<View>
         }
         views.push_back({from + direction * hit.distance, hit.normal, colors->second[hit.triangle], 0, is_patch || hit.distance > kNear});
     }
-    return all > 0 ? sky * (visible / all) : Vector{};
+    for (std::size_t i = 0; i < normals; ++i) light[i] = light[i] + sky * (visible[i] * shares.of(i));
 }
 
-Vector Baker::reflected(const Vector &normal, const std::vector<std::uint32_t> &seen, std::size_t start) const {
-    Vector sum;
-    float all = 0;
+void Baker::add_bounces(const Vector *place, std::size_t normals, const std::uint32_t *seen, Vector *light) const {
+    Vector sums[kMostNormals];
+    float amounts[kMostNormals];
+    Shares shares;
     for (const Vector &direction : directions_) {
-        const float amount = dot(normal, direction);
+        const float amount = dot(place[1], direction);
         if (amount <= kLowest) continue;
-        all += amount;
-        const std::uint32_t number = seen[start++];
+        shares.add(place, normals, direction, amount, amounts);
+        const std::uint32_t number = *seen++;
         if (number == kNone) continue;
         const Patch &patch = patches_[number];
-        sum.x += patch.light.x * patch.color.x * amount;
-        sum.y += patch.light.y * patch.color.y * amount;
-        sum.z += patch.light.z * patch.color.z * amount;
+        const Vector color{patch.light.x * patch.color.x, patch.light.y * patch.color.y, patch.light.z * patch.color.z};
+        for (std::size_t i = 0; i < normals; ++i) sums[i] = sums[i] + color * amounts[i];
     }
-    return all > 0 ? sum * (1 / all) : sum;
+    for (std::size_t i = 0; i < normals; ++i) light[i] = light[i] + sums[i] * shares.of(i);
 }
 
 void Baker::set_options(const Options &options) {
@@ -262,7 +284,9 @@ void Baker::solve() {
         const Sample place = patches_[solved_].place;
         std::vector<View> views;
         std::vector<std::uint32_t> seen;
-        const Vector light = lamps_at(place) + look_around(place, true, views);
+        Vector light;
+        add_lamps(&place.position, 1, 0, &light);
+        add_sky(&place.position, 1, true, views, &light);
         seen.reserve(views.size());
         for (const View &view : views) seen.push_back(patch_of(view));
         Patch &patch = patches_[solved_];
@@ -273,29 +297,37 @@ void Baker::solve() {
     std::vector<Vector> next(patches_.size() - known);
     // the last bounce goes to the pixels themselves
     for (std::uint32_t bounce = 1; bounce < options_.bounces; ++bounce) {
-        for (std::size_t i = known; i < patches_.size(); ++i) next[i - known] = patches_[i].first + reflected(patches_[i].place.normal, patches_[i].seen, 0);
+        for (std::size_t i = known; i < patches_.size(); ++i) {
+            next[i - known] = patches_[i].first;
+            add_bounces(&patches_[i].place.position, 1, patches_[i].seen.data(), &next[i - known]);
+        }
         for (std::size_t i = known; i < patches_.size(); ++i) patches_[i].light = next[i - known];
     }
 }
 
-void Baker::bake(const Sample *samples, std::size_t count, Vector *light) {
+void Baker::bake(const Vector *places, std::size_t count, std::size_t normals, std::uint32_t style, Vector *light) {
+    std::fill_n(light, count * normals, Vector{});
     std::vector<View> views;
     std::vector<std::uint32_t> seen;
     std::vector<std::size_t> starts(count);
+    const bool has_bounces = style == 0 && options_.bounces > 0;
     for (std::size_t i = 0; i < count; ++i) {
         if (is_stopped_) return;
+        const Vector *place = places + i * (1 + normals);
+        add_lamps(place, normals, style, light + i * normals);
+        if (style != 0) continue;
         views.clear();
-        light[i] = lamps_at(samples[i]) + look_around(samples[i], false, views);
-        if (options_.bounces == 0) continue;
+        add_sky(place, normals, false, views, light + i * normals);
+        if (!has_bounces) continue;
         starts[i] = seen.size();
         const std::lock_guard lock(mutex_);
         for (const View &view : views) seen.push_back(patch_of(view));
     }
-    if (options_.bounces == 0) return;
+    if (!has_bounces) return;
     const std::lock_guard lock(mutex_);
     solve();
     if (is_stopped_) return;
-    for (std::size_t i = 0; i < count; ++i) light[i] = light[i] + reflected(samples[i].normal, seen, starts[i]);
+    for (std::size_t i = 0; i < count; ++i) add_bounces(places + i * (1 + normals), normals, seen.data() + starts[i], light + i * normals);
 }
 
 bool Baker::change(std::string_view records) {
@@ -377,14 +409,20 @@ bool Baker::change(std::string_view records) {
     return true;
 }
 
-bool Baker::bake(std::string_view data, std::string &light) {
-    if (data.size() % sizeof(Sample) != 0 || !are_fine(data, kFarthest)) return false;
-    const std::vector<Sample> samples = copy<Sample>(data);
-    for (const Sample &sample : samples) {
-        if (dot(sample.normal, sample.normal) > 1.01f) return false;
+bool Baker::bake(std::string_view request, std::string &light) {
+    std::uint32_t style = 0, normals = 0;
+    if (request.size() < 8) return false;
+    std::memcpy(&style, request.data(), 4);
+    std::memcpy(&normals, request.data() + 4, 4);
+    request.remove_prefix(8);
+    if (normals < 1 || normals > kMostNormals || request.size() % ((1 + normals) * sizeof(Vector)) != 0 || !are_fine(request, kFarthest)) return false;
+    const std::vector<Vector> places = copy<Vector>(request);
+    for (std::size_t i = 0; i < places.size(); ++i) {
+        if (i % (1 + normals) != 0 && dot(places[i], places[i]) > 1.01f) return false;
     }
-    std::vector<Vector> colors(samples.size());
-    bake(samples.data(), samples.size(), colors.data());
+    const std::size_t count = places.size() / (1 + normals);
+    std::vector<Vector> colors(count * normals);
+    bake(places.data(), count, normals, style, colors.data());
     light.assign(reinterpret_cast<const char *>(colors.data()), colors.size() * sizeof(Vector));
     return true;
 }

@@ -20,7 +20,7 @@ function open() {
   return {
     change: (input) => call("lc_change", input),
     bake: (places) => {
-      const status = call("lc_bake", bytes(places));
+      const status = call("lc_bake", join(integers(0, 1), bytes(places)));
       return status === 0 ? new Float32Array(api.memory.buffer.slice(api.lc_output_ptr(), api.lc_output_ptr() + api.lc_output_len())) : null;
     },
   };
@@ -31,7 +31,7 @@ const join = (...parts) => Buffer.concat(parts.map((part) => Buffer.from(part.bu
 const integers = (...list) => new Uint8Array(new Uint32Array(list).buffer);
 
 const wall = [50, -100, 20, 50, 100, 20, 50, 100, 80, 50, -100, 20, 50, 100, 80, 50, -100, 80];
-const lamp = join(integers(2, 1), integers(0), bytes([0, 0, 100, 0, 0, 0, 1e4, 1e4, 5e3, 0, 0, 1, 0, 0, 0, 0]));
+const lamp = join(integers(2, 1), integers(0), bytes([0, 0, 100, 0, 0, 0, 1e4, 1e4, 5e3, 0, 0, 1, 0, 0, 0, 0]), integers(0));
 
 test("module has no imports", () => assert.deepEqual(WebAssembly.Module.imports(module), []));
 

@@ -53,15 +53,20 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *input, std::size_t siz
     std::string end;
     for (const std::uint32_t value : {rays, few, 2u}) end.append(reinterpret_cast<const char *>(&value), 4);
     if (!baker.change(end)) std::abort();
-    std::string samples(data.substr(2, places - places % sizeof(Sample)));
+    // of one or four normals, the ones of the input can be anything
+    std::string samples(data.substr(2, places));
+    const std::uint32_t head[2] = {input[1] % 3 == 0 ? 32u : 0u, 1};
     if (input[1] % 2 == 1) {
+        samples.resize(samples.size() - samples.size() % sizeof(Sample));
         for (std::size_t i = 0; i < samples.size(); i += 4) {
             const float value = i % 24 < 12 ? static_cast<float>(static_cast<signed char>(samples[i])) : i % 24 == 20 ? 1.0f : 0.0f;
             std::memcpy(&samples[i], &value, 4);
         }
-        if (is_changed && !baker.bake(samples, light)) std::abort();
+        samples.insert(0, reinterpret_cast<const char *>(head), 8);
+        if (is_changed && (!baker.bake(samples, light) || light.size() * 2 != samples.size() - 8)) std::abort();
+    } else {
+        baker.bake(samples, light);
     }
-    if (baker.bake(samples, light) && light.size() * 2 != samples.size()) std::abort();
     for (std::size_t i = 0; i + 4 <= light.size(); i += 4) {
         float value = 0;
         std::memcpy(&value, &light[i], 4);

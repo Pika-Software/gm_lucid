@@ -15,22 +15,25 @@
 - Registry and hardware info
 - Limits for clients
 - Noise and scattered points, the same bits as the WebAssembly module `procedural` ( C++ now, it was Rust )
+- Light compiler, native and as WebAssembly. Dreamwork bakes levels with it, also after edits
+- Physics on Jolt: worlds, bodies, bodies of players, guessing on clients, portals for bodies and walkers. What is open is in "Physics" below
+- The MCP bridge of Dreamwork in Lua ( `modules/mcp/bridge.lua` ), `gm_mcp` only loads without `lucid`
+- GitHub builds and tests everything for Linux, Windows and macOS, and publishes a release if all of it passes
 
 ## Next, in this order
 
-1. Light compiler, see "Light" below, then the rest of the physics ( Jolt ), see "Physics" below
-2. WebRTC data channels
-3. Batch math, only where the data stays in C++: there is no gain for Lua tables
-4. Workshop and bytecode
-5. macOS
+Agreed with the owner on 2026-12-31.
 
-## Before the first release
+1. The release with protocol 14, and tests in the real game: the menu, Windows, a client that downloads over the `http` transport of Dreamwork
+2. Test the MCP bridge in the menu, it only ran on servers. Then remove the fallback to `gm_mcp`, after the owner agrees
+3. The rest of the physics: joints and floating first, then ragdolls, vehicles and the other open points below
+4. Light: soft borders of shadows here, cache, sync, probes and props in Dreamwork
+5. Workshop and bytecode
+6. Batch math, only where the data stays in C++: there is no gain for Lua tables
+7. WebRTC data channels, once something in Dreamwork needs them
+8. macOS in the real game. It builds and passes the tests, nobody has played with it
 
-- Test in a real game client, in the real menu and on real Windows. Until now: the server on Linux, native tests on Linux and under Wine.
-- Test a real client that downloads over the `http` transport of Dreamwork.
-- Create the GitHub repository and run the CI for the first time.
-- Remove the separate `gm_mcp` module from Dreamwork, after the owner agrees.
-- Archive the old `dw-*-wasm` repositories once the new releases work.
+After the releases work for a while: archive the old `dw-*-wasm` repositories.
 
 ## Maybe later
 
@@ -52,7 +55,7 @@ A new light compiler for levels of Dreamwork that change: `src/core/light.cpp`, 
 - [x] Rays, lamps, sun, sky, 3D skybox, bounces, limits, fuzzer
 - [x] The same question always has the same answer: patches of bounces come from the scene, not from the ray that met them first, and the light of every bounce is kept
 - [x] Dreamwork gives it levels: `std/gfx/level/bake.lua`. In `gm_construct` the middle is 1.004 for flat faces, 0.994 for bumps and 1.005 for terrain, 75 % of the pixels are within 10 %. The others are at soft borders of shadows and in places that are nearly black
-- [ ] Light after edits, step 8.4 of the plan. Only the difference between the light before and after an edit goes onto the light of the map, so nothing jumps where nothing changed
+- [x] Light after edits, step 8.4 of the plan. Only the difference between the light before and after an edit goes onto the light of the map, so nothing jumps where nothing changed
 - [ ] Smooth normals and the average over a pixel at the border of a shadow, `vrad` has both
 - [ ] Rays in packets with SIMD, only if it is too slow
 
@@ -75,7 +78,7 @@ Steps:
 - [ ] Rising ground that pushes, the weight of a player on what they stand on
 - [ ] The old pushing of `source_movement` ( `push`, the smaller `Shadow` ) is only for servers without `lucid`
 - [x] Portals, `lucid.physics.portal`: a dynamic body in one has a second half on the other side. Before a step both get the same speed and place and half of the mass, after it they are one body again, on the side of its middle, so all other functions know nothing about it. An own constraint takes the mean of both and needs no memory. It asks for 20 solver steps, only for what touches it: with the usual 10, 3 of 44 stacks of 6 fell, without a portal none. `SetSimCollideBodyVsBody` ignores the level behind the plane, an invisible frame takes its place. Traps: Jolt's `SetPositionAndRotation` starts the time until sleep again; only the half with the middle may touch the frame; a flag that contacts are old has to be part of `save`. 32 portals and 300 awake bodies: 0.2 ms more for a step
-- [ ] Portals, open: `LinearCast` does not ask the function above, so fast bodies are checked like slow ones while they are in one. Walkers, lifts and queries that know the other side
+- [ ] Portals, open: `LinearCast` does not ask the function above, so fast bodies are checked like slow ones while they are in one. Lifts, and queries that know the other side. Walkers are done in Dreamwork, the sync is next there
 - [x] Going back in time: `lucid.physics.save` and `restore`. The same steps after it give the same bits. What code changed since then stays. 200 bodies: 0.05 ms to save, 0.04 ms to go back, 66 KiB
 - [x] Clients simulate the bodies they created themselves ( debris, casings ), the ones of the server are like lifts for them
 - [x] Core of the guessing, `lucid.physics.correct`: the world logs what was done to it since the last `save`. `correct` goes back to a number, takes over the places of the server and does everything again. In a test with two worlds and a delay of 120 / 212 ms there and back, a player who pushes a tower of crates is corrected by 0.36 / 1.25 units at most, and a kick of somebody else is taken over without a rest. 7 ticks again: 0.25 ms for 50 bodies, 2 ms for 200, 24 ms for 1000, so only what is near may be guessed

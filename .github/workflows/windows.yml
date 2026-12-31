@@ -1,0 +1,26 @@
+# For now: only what fails on Windows, instead of build.yml.
+name: Windows
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  connections:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: ilammy/msvc-dev-cmd@v1.13.0
+        with:
+          arch: x64
+      - run: cmake --preset win64
+      - run: cmake --build --preset win64 --parallel --target core_test net_test http_test websocket_test server_test
+      - run: ctest --test-dir build/win64 --output-on-failure -R "^(core|net|http|websocket|server)$"
+      # what depends on the time fails only sometimes
+      - if: always()
+        run: ctest --test-dir build/win64 --output-on-failure -R "^(core|server)$" --repeat until-fail:4

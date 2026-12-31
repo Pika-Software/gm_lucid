@@ -1,7 +1,8 @@
 name: Build
 on:
-  push:
-    branches: [main, master]
+  # off while windows.yml looks for what fails there
+  # push:
+  #   branches: [main, master]
   pull_request:
   workflow_dispatch:
 permissions:

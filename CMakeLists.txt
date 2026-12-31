@@ -69,6 +69,10 @@ if(MSVC)
 else()
     target_compile_options(lucid_options INTERFACE -Wall -Wextra -Wpedantic)
 endif()
+if(WIN32)
+    # else its headers replace std::min and std::max, the ones of MinGW do not
+    target_compile_definitions(lucid_options INTERFACE NOMINMAX)
+endif()
 
 include(cmake/crypto.cmake)
 include(cmake/image.cmake)

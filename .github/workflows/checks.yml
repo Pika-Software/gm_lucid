@@ -1,0 +1,61 @@
+# Slow checks, not for every push and no release waits for them. Run them on your own machine after changes of what they check.
+name: Checks
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  shadercompiler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - run: LINES_ON_FAILURE=400 scripts/modules.sh shadercompiler
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: shader-code
+          path: modules/shadercompiler/dist/c
+          if-no-files-found: error
+  sanitizers:
+    needs: shadercompiler
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [asan, tsan]
+    # ThreadSanitizer of GCC 11 does not know how `wait_for` waits and reports races that are none
+    env: { CC: gcc-12, CXX: g++-12 }
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8
+        with:
+          name: shader-code
+          path: modules/shadercompiler/dist/c
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build g++-12 && pip install websockets
+      # newer kernels randomize more address bits than its ThreadSanitizer supports
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      - run: cmake --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }} --parallel
+      - run: ctest --test-dir build/${{ matrix.preset }} --output-on-failure
+  # every joined server can send data to these decoders
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build clang
+      - run: cmake --preset fuzz
+      - run: cmake --build --preset fuzz --parallel
+      - run: mkdir corpus && build/fuzz/codec_fuzz -max_total_time=120 -max_len=4096 -fork=4 corpus
+      - run: mkdir corpus-image && build/fuzz/image_fuzz -max_total_time=120 -max_len=8192 -fork=4 corpus-image modules/image/tests/fixtures
+      - run: mkdir corpus-audio && build/fuzz/audio_fuzz -max_total_time=120 -max_len=8192 -fork=4 corpus-audio tests/sounds
+      - run: mkdir corpus-physics && build/fuzz/physics_fuzz -max_total_time=120 -max_len=2048 -fork=4 corpus-physics
+      - run: mkdir corpus-noise && build/fuzz/noise_fuzz -max_total_time=60 -max_len=128 -fork=4 corpus-noise
+      - run: mkdir corpus-light && build/fuzz/light_fuzz -max_total_time=120 -max_len=1024 -fork=4 corpus-light
+      - run: mkdir corpus-dns && build/fuzz/dns_fuzz -max_total_time=120 -max_len=1024 -fork=4 corpus-dns
+      - run: mkdir corpus-crypto && build/fuzz/crypto_fuzz -max_total_time=120 -max_len=4096 -fork=4 corpus-crypto

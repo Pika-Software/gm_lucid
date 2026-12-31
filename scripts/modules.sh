@@ -25,7 +25,7 @@ module() {
     steamaudio) shell "$1" "scripts/setup.sh && scripts/build-all.sh && node test/smoke.mjs \
         && scripts/build-gmod.sh && node test/smoke-gmod.mjs \
         && scripts/build-gmod.sh native && node test/smoke-gmod.mjs dist/native/steam_audio_native.wasm \
-        && cp dist/gmod/steam_audio_gmod.wasm dist/native/steam_audio_native.wasm dist/steam_audio.{js,wasm} ../../dist/" ;;
+        && cp dist/gmod/steam_audio_gmod.{wasm,aot} dist/native/steam_audio_native.wasm dist/steam_audio.{js,wasm} ../../dist/" ;;
     vtf) shell "$1" "npm test && cp dist/texconv.wasm ../../dist/" ;;
     *) echo "unknown module $1" >&2; return 1 ;;
     esac

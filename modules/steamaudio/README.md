@@ -45,10 +45,10 @@ Both are built with native Wasm exceptions (`-fwasm-exceptions`, override with `
 
 | Command                          | Output                                 | Runs on                                                    |
 | -------------------------------- | -------------------------------------- | ---------------------------------------------------------- |
-| `./scripts/build-gmod.sh`        | `dist/gmod/steam_audio_gmod.wasm`      | GMod's Chromium 86, and gm_wasm on every platform           |
+| `./scripts/build-gmod.sh`        | `dist/gmod/steam_audio_gmod.wasm`, `.aot` | GMod's Chromium 86, and gm_wasm on every platform           |
 | `./scripts/build-gmod.sh native` | `dist/native/steam_audio_native.wasm`  | [gm_wasm](https://github.com/unknown-gd/gm_wasm) with SIMD128 (not on Windows), not Chromium 86 |
 
-`node test/smoke-gmod.mjs [file]` tests them. Releases ship both `.wasm` files (the Chromium one also as `steam-audio-wasm-gmod-<sha>.tar.gz`). Both have the same exports and imports. The native variant keeps Steam Audio's SIMD code, but gm_wasm's interpreter doesn't gain from it today: reflections take the same time and rendering is about 50% slower than with the Chromium file.
+`node test/smoke-gmod.mjs [file]` tests them. Releases ship both `.wasm` files (the Chromium one also as `steam-audio-wasm-gmod-<sha>.tar.gz`). Both have the same exports and imports. The `.aot` file is the first one as native code for gm_wasm on x86_64 Linux servers, about 17 times faster there; it is built when `WAMRC` points at gm_wasm's `wamrc`, which the dev shell does. The native variant keeps Steam Audio's SIMD code, but gm_wasm's interpreter doesn't gain from it today: reflections take the same time and rendering is about 50% slower than with the Chromium file.
 
 ### Chromium variant
 

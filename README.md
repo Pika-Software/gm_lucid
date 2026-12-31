@@ -74,7 +74,7 @@ Most players have no binary modules, so Dreamwork runs the same work as WebAssem
 | `modules/lightcompiler` | `lightcompiler.wasm`, `.aot` | baked light: lamps, sun, sky and bounces |
 | `modules/procedural` | `procedural.wasm`, `.aot` | noise and scatter |
 | `modules/shadercompiler` | `vkd3d-shader.wasm` | HLSL compiler, `lucid_shader` is made of it |
-| `modules/steamaudio` | `steam_audio_gmod.wasm`, `steam_audio_native.wasm` | Steam Audio |
+| `modules/steamaudio` | `steam_audio_gmod.wasm`, `.aot`, `steam_audio_native.wasm` | Steam Audio |
 | `modules/vtf` | `texconv.wasm` | VTF, PNG, JPEG, GIF, WebP |
 
 They stay separate files: a client loads only what it needs, and a crash in one does not touch the others. `scripts/modules.sh [name...]` builds and tests them at the same time into `dist/` ( needs Nix ). The `.aot` files are for [gm_wasm](https://github.com/unknown-gd/gm_wasm) on x86_64 servers.

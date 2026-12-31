@@ -71,6 +71,7 @@
             wabt
           ];
           STEAM_AUDIO_SOURCE = steam-audio;
+          WAMRC = "${gm_wasm.packages.${system}.wamrc}/bin/wamrc";
         };
       };
     };

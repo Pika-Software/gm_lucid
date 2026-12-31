@@ -164,6 +164,13 @@ if [[ "$VARIANT" == chromium ]]; then
   else
     echo "warning: wasm-objdump (wabt) not found, skipping feature check" >&2
   fi
+
+  # gm_wasm's patched wamrc also builds steam_audio_gmod.aot ( x86_64 ) for the server. Not another one, and none
+  # before gm_wasm 16e8c89: they call the WASI imports of this module directly, which crashes the server.
+  if [[ -n "${WAMRC:-}" ]]; then
+    "$WAMRC" --target=x86_64 --opt-level=3 --bounds-checks=1 --stack-bounds-checks=1 --enable-multi-thread \
+      -o "${WASM%.wasm}.aot" "$WASM"
+  fi
 fi
 
 ls -lh "$WASM"

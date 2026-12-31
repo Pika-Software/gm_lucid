@@ -792,6 +792,25 @@ int audio_close(lua_State *L) {
 
 int audio_decode(lua_State *L) { return push_job(L, self<State>(L).runtime.decode_audio(check_string(L, 1, "data"))); }
 
+// codec, samples, rate, channels, format?, quality?
+int audio_encode(lua_State *L) {
+    audio::EncodeJob job;
+    const auto codec = audio::find_codec(check_string(L, 1, "codec"));
+    if (!codec) throw Fault("codec must be flac, vorbis or opus");
+    job.codec = *codec;
+    job.data = check_string(L, 2, "samples");
+    // what the codec can't store is the result of the job, it may be a sound of anybody
+    job.rate = static_cast<std::uint32_t>(check_integer(L, 3, "rate", 0, 0xFFFFFFFF));
+    job.channels = static_cast<std::uint32_t>(check_integer(L, 4, "channels", 0, 0xFFFF));
+    if (!is_none(L, 5)) {
+        const auto samples = audio::find_samples(check_string(L, 5, "format"));
+        if (!samples) throw Fault("format must be uint8, int16, int24, int32 or float32");
+        job.samples = *samples;
+    }
+    if (!is_none(L, 6)) job.quality = static_cast<float>(check_number(L, 6, "quality"));
+    return push_job(L, self<State>(L).runtime.encode_audio(job));
+}
+
 // samples, rate, channels: int16, left and right by turns.
 int audio_create(lua_State *L) {
     const std::string_view samples = check_string(L, 1, "samples");
@@ -1664,6 +1683,7 @@ void push_library(lua_State *L, State *state) {
     set_function<audio_open>(L, "open", state);
     set_function<audio_close>(L, "close", state);
     set_function<audio_decode>(L, "decode", state);
+    set_function<audio_encode>(L, "encode", state);
     set_function<audio_create>(L, "create", state);
     set_function<audio_samples>(L, "samples", state);
     set_function<audio_free>(L, "free", state);

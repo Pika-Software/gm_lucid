@@ -35,7 +35,7 @@
           nativeBuildInputs = with pkgs; [ cmake ninja ];
         };
 
-        # modules/{compress,crypto,image,procedural,shadercompiler}
+        # modules/{audio,compress,crypto,image,procedural,shadercompiler}
         wasm = pkgs.mkShell {
           packages = with pkgs; [
             # unwrapped: the wrapper adds flags of the host that break --target=wasm32

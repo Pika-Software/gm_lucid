@@ -121,7 +121,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: [compress, crypto, image, lightcompiler, procedural, steamaudio]
+        module: [audio, compress, crypto, image, lightcompiler, procedural, steamaudio]
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7.0.1

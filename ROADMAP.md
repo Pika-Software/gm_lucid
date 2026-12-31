@@ -9,7 +9,7 @@
 - Compression and checksums
 - Crypto: Argon2, scrypt, AES, X25519, Ed25519, RSA. Dreamwork uses it once its crypto files are committed and `modules/worklets/crypto.lua` is loaded.
 - VTF, PNG, JPEG, GIF and WebP to each other
-- Steam Audio with a mixer, decoders and the output to the sound card. Dreamwork only has the internal `engine.audio`, the public API is not designed yet.
+- Steam Audio with a mixer, decoders, encoders ( FLAC, Vorbis, Opus ) and the output to the sound card. Dreamwork only has the internal `engine.audio`, the public API is not designed yet.
 - Shader compiler
 - Files and the watcher
 - Registry and hardware info

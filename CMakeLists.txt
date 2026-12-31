@@ -72,6 +72,7 @@ endif()
 
 include(cmake/crypto.cmake)
 include(cmake/image.cmake)
+include(cmake/audio_codecs.cmake)
 include(cmake/audio.cmake)
 include(cmake/physics.cmake)
 include(cmake/noise.cmake)
@@ -84,8 +85,8 @@ list(TRANSFORM LUCID_IMAGE_SOURCES PREPEND src/core/)
 add_library(lucid_image STATIC ${LUCID_IMAGE_SOURCES})
 target_link_libraries(lucid_image PRIVATE lucid_codec lucid_wuffs webp webpdemux ZLIB::ZLIB lucid_options)
 
-add_library(lucid_audio STATIC src/core/audio_decode.cpp src/core/audio_engine.cpp src/core/threads.cpp)
-target_link_libraries(lucid_audio PRIVATE lucid_phonon lucid_decoders lucid_pffft lucid_options)
+add_library(lucid_audio STATIC src/core/audio_decode.cpp src/core/audio_encode.cpp src/core/audio_engine.cpp src/core/threads.cpp)
+target_link_libraries(lucid_audio PRIVATE lucid_phonon lucid_audio_codecs lucid_audio_device lucid_pffft lucid_options)
 
 add_library(lucid_physics STATIC src/core/physics.cpp)
 target_link_libraries(lucid_physics PRIVATE Jolt lucid_options)

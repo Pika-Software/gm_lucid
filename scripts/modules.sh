@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Builds and tests the WebAssembly modules, at the same time. The results are in dist/, logs in build/modules/.
-# Usage: scripts/modules.sh [compress crypto image lightcompiler procedural shadercompiler steamaudio]
+# Usage: scripts/modules.sh [audio compress crypto image lightcompiler procedural shadercompiler steamaudio]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-[ $# -gt 0 ] || set -- compress crypto image lightcompiler procedural shadercompiler steamaudio
+[ $# -gt 0 ] || set -- audio compress crypto image lightcompiler procedural shadercompiler steamaudio
 mkdir -p dist build/modules
 
 shell() { # name, command
@@ -17,6 +17,7 @@ shell() { # name, command
 
 module() {
     case $1 in
+    audio) shell "$1" "npm test && cp dist/audio.{wasm,aot} ../../dist/" ;;
     compress) shell "$1" "npm test && cp dist/compress.{wasm,aot} ../../dist/" ;;
     crypto) shell "$1" "npm test && cp dist/crypto.{wasm,aot} ../../dist/" ;;
     image) shell "$1" "npm test && cp dist/image.wasm ../../dist/" ;;

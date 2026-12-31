@@ -266,6 +266,8 @@ public:
     bool close_audio(Id scene);
     // Answered by one Result event, after that its id is the sound. 0 like run().
     Id decode_audio(std::string_view data);
+    // `data` of the job is copied. Answered by one Result event with the file. 0 like run().
+    Id encode_audio(audio::EncodeJob job);
     const audio::Sound *find_sound(Id sound) const;
     // A sound of interleaved samples in this byte order, usable at once. 0 if there is no memory left for sounds.
     Id create_sound(std::string_view samples, std::uint32_t rate, std::uint32_t channels);

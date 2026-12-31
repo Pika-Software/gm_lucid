@@ -16,6 +16,8 @@ namespace lucid::audio {
 
 using Id = std::uint32_t;
 
+inline constexpr std::uint32_t kRate = 48000;
+
 // A decoded sound with 1 or 2 channels.
 struct Sound {
     std::uint32_t rate = 0;
@@ -38,12 +40,33 @@ struct Decoded {
 };
 Decoded decode(const DecodeJob &job) noexcept;
 
+// How samples are stored, all of them in this byte order.
+enum class Samples : std::uint8_t { Uint8, Int16, Int24, Int32, Float32 };
+enum class Codec : std::uint8_t { Flac, Vorbis, Opus };
+std::optional<Samples> find_samples(std::string_view name);
+std::optional<Codec> find_codec(std::string_view name);
+
+struct EncodeJob {
+    std::string_view data{};  // interleaved samples
+    Samples samples = Samples::Int16;
+    std::uint32_t rate = kRate;
+    std::uint32_t channels = 1;  // up to 8 for FLAC, else 1 or 2
+    Codec codec = Codec::Flac;
+    float quality = 5;        // 0 to 10. FLAC loses nothing, only floats become int24
+    std::size_t limit = 512u * 1024 * 1024;  // of the file
+    const std::atomic<bool> *stop = nullptr;
+};
+struct Encoded {
+    std::string data{};  // a FLAC or Ogg file, the ones of Opus always have 48000 Hz
+    std::string error{};  // not empty if it failed
+};
+Encoded encode(const EncodeJob &job) noexcept;
+
 // Axes and units are the ones of the game: x forward, y left, z up. Settings::units of them are one meter.
 struct Vector {
     float x = 0, y = 0, z = 0;
 };
 
-inline constexpr std::uint32_t kRate = 48000;
 inline constexpr std::size_t kBlock = 256;
 
 enum class Output : std::uint8_t {

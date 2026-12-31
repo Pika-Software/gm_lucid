@@ -1,4 +1,4 @@
-# Steam Audio, decoders for sounds and the output to the sound card.
+# Steam Audio and the output to the sound card, audio_codecs.cmake has the decoders and encoders.
 
 # Its own build needs a CMake before 4 and downloads much that is not needed here: Embree, IPP, OpenCL, GPU libraries and files with
 # measured heads ( SOFA ). cmake/steamaudio has the headers that flatc makes of its schemas.
@@ -110,55 +110,14 @@ else()
 endif()
 target_link_libraries(lucid_phonon PRIVATE lucid_pffft)
 
-# Sounds of any server get into these decoders, so for Vorbis and Opus the ones of Xiph, which are fuzzed all the time.
-FetchContent_Declare(ogg
-    URL https://github.com/xiph/ogg/releases/download/v1.3.6/libogg-1.3.6.tar.gz
-    URL_HASH SHA256=83e6704730683d004d20e21b8f7f55dcb3383cdf84c0daedf30bde175f774638
-    SOURCE_SUBDIR none)
-FetchContent_Declare(vorbis
-    URL https://github.com/xiph/vorbis/releases/download/v1.3.7/libvorbis-1.3.7.tar.gz
-    URL_HASH SHA256=0e982409a9c3fc82ee06e08205b1355e5c6aa4c36bca58146ef399621b0ce5ab
-    SOURCE_SUBDIR none)
-FetchContent_Declare(opus
-    URL https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
-    URL_HASH SHA256=6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
-    EXCLUDE_FROM_ALL)
-FetchContent_Declare(opusfile
-    URL https://github.com/xiph/opusfile/releases/download/v0.12/opusfile-0.12.tar.gz
-    URL_HASH SHA256=118d8601c12dd6a44f52423e68ca9083cc9f2bfe72da7a8c1acb22a80ae3550b
-    SOURCE_SUBDIR none)
-FetchContent_Declare(drlibs
-    URL https://github.com/mackron/dr_libs/archive/dfbebc36e7a17a0f9511798c1bd77d96f0e74413.tar.gz
-    URL_HASH SHA256=3b985f8c14fd34718ba209f8df265f49bdbd0800e51b6fec559e4ecfd98d2261
-    SOURCE_SUBDIR none)
 FetchContent_Declare(miniaudio
     URL https://raw.githubusercontent.com/mackron/miniaudio/0.11.26/miniaudio.h
     URL_HASH SHA256=6b376c7fbb1352ba1e0e432ab66069b335ea9405e45cb6c30b97ef0f3c9c3e0e
     DOWNLOAD_NO_EXTRACT ON)
-set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
-set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(ogg vorbis opus opusfile drlibs miniaudio)
-
-file(WRITE ${CMAKE_BINARY_DIR}/ogg/ogg/config_types.h "#include <stdint.h>
-typedef int16_t ogg_int16_t;
-typedef uint16_t ogg_uint16_t;
-typedef int32_t ogg_int32_t;
-typedef uint32_t ogg_uint32_t;
-typedef int64_t ogg_int64_t;
-typedef uint64_t ogg_uint64_t;
-")
-set(vorbis ${vorbis_SOURCE_DIR}/lib)
-add_library(lucid_decoders STATIC ${ogg_SOURCE_DIR}/src/bitwise.c ${ogg_SOURCE_DIR}/src/framing.c
-    ${vorbis}/mdct.c ${vorbis}/smallft.c ${vorbis}/block.c ${vorbis}/envelope.c ${vorbis}/window.c ${vorbis}/lsp.c ${vorbis}/lpc.c
-    ${vorbis}/analysis.c ${vorbis}/synthesis.c ${vorbis}/psy.c ${vorbis}/info.c ${vorbis}/floor1.c ${vorbis}/floor0.c ${vorbis}/res0.c
-    ${vorbis}/mapping0.c ${vorbis}/registry.c ${vorbis}/codebook.c ${vorbis}/sharedbook.c ${vorbis}/lookup.c ${vorbis}/bitrate.c
-    ${vorbis}/vorbisfile.c
-    ${opusfile_SOURCE_DIR}/src/info.c ${opusfile_SOURCE_DIR}/src/internal.c ${opusfile_SOURCE_DIR}/src/opusfile.c ${opusfile_SOURCE_DIR}/src/stream.c
-    src/core/audio_libraries.c)
-target_include_directories(lucid_decoders SYSTEM PUBLIC ${CMAKE_BINARY_DIR}/ogg ${ogg_SOURCE_DIR}/include ${vorbis_SOURCE_DIR}/include
-    ${opusfile_SOURCE_DIR}/include ${opus_SOURCE_DIR}/include ${drlibs_SOURCE_DIR} ${miniaudio_SOURCE_DIR} PRIVATE ${vorbis})
-target_compile_definitions(lucid_decoders PUBLIC DR_WAV_NO_STDIO DR_MP3_NO_STDIO DR_FLAC_NO_STDIO OV_EXCLUDE_STATIC_CALLBACKS)
+FetchContent_MakeAvailable(miniaudio)
+add_library(lucid_audio_device STATIC src/core/audio_device.c)
+target_include_directories(lucid_audio_device SYSTEM PUBLIC ${miniaudio_SOURCE_DIR})
 if(NOT MSVC)
-    target_compile_options(lucid_decoders PRIVATE -w)
+    target_compile_options(lucid_audio_device PRIVATE -w)
 endif()
-target_link_libraries(lucid_decoders PUBLIC opus $<$<BOOL:${UNIX}>:m> ${CMAKE_DL_LIBS})
+target_link_libraries(lucid_audio_device PUBLIC $<$<BOOL:${UNIX}>:m> ${CMAKE_DL_LIBS})

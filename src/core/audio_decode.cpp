@@ -215,21 +215,29 @@ void read(std::string_view data, Collector &out) {
     out.fail("unknown sound format");
 }
 
+Decoded run(const DecodeJob &job) {
+    auto sound = std::make_shared<Sound>();
+    Collector out(job, *sound);
+    read(job.data, out);
+    if (out.error.empty() && sound->samples.empty()) out.fail("sound: there is nothing in it");
+    if (!out.error.empty()) return {nullptr, std::move(out.error)};
+    sound->samples.shrink_to_fit();
+    return {std::move(sound), {}};
+}
+
 }  // namespace
 
 Decoded decode(const DecodeJob &job) noexcept {
+#ifdef __cpp_exceptions
     try {
-        auto sound = std::make_shared<Sound>();
-        Collector out(job, *sound);
-        read(job.data, out);
-        if (out.error.empty() && sound->samples.empty()) out.fail("sound: there is nothing in it");
-        if (!out.error.empty()) return {nullptr, std::move(out.error)};
-        sound->samples.shrink_to_fit();
-        return {std::move(sound), {}};
+        return run(job);
     } catch (const std::exception &) {
         // of the buffers, the libraries are C
         return {nullptr, "out of memory"};
     }
+#else
+    return run(job);
+#endif
 }
 
 }  // namespace lucid::audio

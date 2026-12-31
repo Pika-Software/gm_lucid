@@ -69,6 +69,19 @@ Id Runtime::decode_audio(std::string_view data) {
     });
 }
 
+Id Runtime::encode_audio(audio::EncodeJob job) {
+    if (!fits(job.data.size())) return 0;
+    job.limit = std::min(job.limit, limits_.output);
+    const std::size_t size = job.data.size();
+    return start(size, [input = std::make_shared<std::string>(job.data), job](Event &event, const Workers::Stop &stop) mutable {
+        job.data = *input;
+        job.stop = &stop;
+        audio::Encoded result = audio::encode(job);
+        event.failed = !result.error.empty();
+        event.data = std::move(event.failed ? result.error : result.data);
+    });
+}
+
 Id Runtime::create_sound(std::string_view samples, std::uint32_t rate, std::uint32_t channels) {
     if (samples.size() > std::min(limits_.output, limits_.sounds - std::min(sound_size_, limits_.sounds))) return 0;
     auto sound = std::make_shared<audio::Sound>();

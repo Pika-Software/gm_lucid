@@ -1,0 +1,9 @@
+{
+  "name": "dw-audio-wasm",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "scripts/build.sh",
+    "test": "scripts/build.sh && node --test \"tests/*.test.js\""
+  }
+}

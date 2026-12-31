@@ -1,5 +1,6 @@
 // Tests of the sounds and the scene without Lua. Usage: audio_test [name], audio_test --bench, audio_test --play <file> to hear one,
-// audio_test --decode <file> prints rate, channels and frames and writes the samples to stdout
+// audio_test --decode <file> prints rate, channels and frames and writes the samples to stdout,
+// audio_test --encode <flac | vorbis | opus> <file> [quality] writes the new file to stdout
 #include "../src/core/audio.hpp"
 #include "../src/core/runtime.hpp"
 
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -195,6 +197,184 @@ void decoding() {
     job.limit = 1 << 20;
     job.stop = &stop;
     CHECK(decode(job).error == "stopped");
+}
+
+std::string bytes_of(const std::vector<std::int16_t> &samples) { return {reinterpret_cast<const char *>(samples.data()), samples.size() * 2}; }
+
+// How much louder the sound is than what differs, in dB. Both have a tone per channel.
+double quality_of(const Sound &sound, double left, double right, double level) {
+    double signal = 0, noise = 0;
+    const std::size_t frames = sound.frames(), edge = sound.rate / 50;
+    for (std::size_t i = edge; i + edge < frames; ++i) {
+        for (std::uint32_t c = 0; c < sound.channels; ++c) {
+            const double expected = level * std::sin(2 * 3.14159265358979 * (c == 0 ? left : right) * static_cast<double>(i) / sound.rate);
+            const double off = sound.samples[i * sound.channels + c] / 32768.0 - expected;
+            signal += expected * expected;
+            noise += off * off;
+        }
+    }
+    return 10 * std::log10(signal / std::max(noise, 1e-20));
+}
+
+std::string stored(double value, Samples samples) {
+    if (samples == Samples::Float32) {
+        const auto number_ = static_cast<float>(value);
+        return {reinterpret_cast<const char *>(&number_), 4};
+    }
+    const int size = samples == Samples::Uint8 ? 1 : samples == Samples::Int16 ? 2 : samples == Samples::Int24 ? 3 : 4;
+    const double most = std::ldexp(1.0, 8 * size - 1);
+    const auto integer = static_cast<std::int64_t>(std::llround(value * (most - 1))) + (size == 1 ? 128 : 0);
+    return number(static_cast<std::size_t>(integer), size);
+}
+
+void encoding() {
+    std::mt19937 random(7);
+    // FLAC gives back what it got
+    for (const std::uint32_t channels : {1u, 2u}) {
+        for (const std::size_t frames : {std::size_t{1}, std::size_t{17}, std::size_t{4095}, std::size_t{4096}, std::size_t{4097}, std::size_t{50000}}) {
+            std::vector<std::int16_t> samples(frames * channels);
+            for (std::size_t i = 0; i < samples.size(); ++i) {
+                samples[i] = i % 3000 < 100 ? static_cast<std::int16_t>(random()) : static_cast<std::int16_t>(12000 * std::sin(static_cast<double>(i) * 0.05) + static_cast<double>(random() % 50));
+            }
+            const std::string data = bytes_of(samples);
+            for (const std::uint32_t rate : {1000u, 44100u, 192000u, 655350u, 768000u}) {
+                EncodeJob job;
+                job.data = data;
+                job.rate = rate;
+                job.channels = channels;
+                const Encoded file = encode(job);
+                const Decoded back = decode({file.data});
+                CHECK(file.error.empty() && back.sound != nullptr && back.sound->rate == rate && back.sound->channels == channels && back.sound->samples == samples);
+            }
+        }
+    }
+
+    const auto encoded = [](Codec codec, Samples samples, std::uint32_t rate, std::uint32_t channels, std::size_t frames, double level, float quality) {
+        std::string data;
+        for (std::size_t i = 0; i < frames; ++i) {
+            for (std::uint32_t c = 0; c < channels; ++c) {
+                data += stored(level * std::sin(2 * 3.14159265358979 * (c == 0 ? 440 : 660) * static_cast<double>(i) / rate), samples);
+            }
+        }
+        EncodeJob job;
+        job.data = data;
+        job.samples = samples;
+        job.rate = rate;
+        job.channels = channels;
+        job.codec = codec;
+        job.quality = quality;
+        return encode(job);
+    };
+
+    for (const Codec codec : {Codec::Flac, Codec::Vorbis, Codec::Opus}) {
+        const char *name = codec == Codec::Flac ? "flac" : codec == Codec::Vorbis ? "vorbis" : "opus";
+        for (const Samples samples : {Samples::Uint8, Samples::Int16, Samples::Int24, Samples::Int32, Samples::Float32}) {
+            const Encoded file = encoded(codec, samples, 48000, 2, 24000, 0.5, 8);
+            const Decoded back = decode({file.data});
+            CHECK(back.sound != nullptr && back.sound->frames() == 24000 && back.sound->channels == 2);
+            const double quality = back.sound == nullptr ? 0 : quality_of(*back.sound, 440, 660, 0.5);
+            CHECK(quality > (codec == Codec::Flac && samples != Samples::Uint8 ? 80 : 20));
+            if (quality <= 20) std::printf("  %s, format %d: %.1f dB %s\n", name, static_cast<int>(samples), quality, file.error.c_str());
+        }
+        for (const std::uint32_t rate : {8000u, 11025u, 16000u, 22050u, 32000u, 44100u, 47999u, 96000u, 192000u}) {
+            const Encoded file = encoded(codec, Samples::Int16, rate, 1, rate / 2, 0.5, 8);
+            const Decoded back = decode({file.data});
+            const std::uint32_t expected = codec == Codec::Opus ? 48000 : rate;
+            CHECK(back.sound != nullptr && back.sound->rate == expected);
+            if (back.sound == nullptr) {
+                std::printf("  %s, %u Hz: %s\n", name, rate, file.error.c_str());
+                continue;
+            }
+            const std::size_t frames = codec == Codec::Opus ? (std::size_t{rate / 2} * 48000 + rate - 1) / rate : rate / 2;
+            CHECK(back.sound->frames() == frames);
+            const double quality = quality_of(*back.sound, 440, 440, 0.5);
+            CHECK(quality > 20);
+            if (quality <= 20 || back.sound->frames() != frames) std::printf("  %s, %u Hz: %.1f dB, %zu of %zu frames\n", name, rate, quality, back.sound->frames(), frames);
+        }
+        // the length stays, also of very short ones
+        for (const std::size_t frames : {1u, 2u, 63u, 647u, 648u, 649u, 960u, 4096u, 8192u}) {
+            const Encoded file = encoded(codec, Samples::Int16, 48000, 1, frames, 0.5, 5);
+            const Decoded back = decode({file.data});
+            CHECK(back.sound != nullptr && back.sound->frames() == frames);
+            if (back.sound == nullptr || back.sound->frames() != frames) std::printf("  %s, %zu frames: %zu\n", name, frames, back.sound == nullptr ? 0 : back.sound->frames());
+        }
+        // more quality is a larger file
+        if (codec != Codec::Flac) {
+            std::vector<std::int16_t> noise(96000);
+            for (std::int16_t &sample : noise) sample = static_cast<std::int16_t>(static_cast<int>(random() % 20000) - 10000);
+            const std::string data = bytes_of(noise);
+            std::size_t last = 0;
+            for (const float quality : {0.0f, 3.0f, 5.0f, 10.0f}) {
+                EncodeJob job;
+                job.data = data;
+                job.codec = codec;
+                job.quality = quality;
+                const std::size_t size = encode(job).data.size();
+                CHECK(size > last);
+                last = size;
+            }
+        }
+        // what is no number or too loud
+        std::vector<float> wild(20000);
+        for (std::size_t i = 0; i < wild.size(); ++i) {
+            const float values[] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(), 1e30f, -5, 0, 1, -1};
+            wild[i] = values[i / 100 % 8];
+        }
+        EncodeJob job;
+        job.data = {reinterpret_cast<const char *>(wild.data()), wild.size() * 4};
+        job.samples = Samples::Float32;
+        job.codec = codec;
+        const Encoded file = encode(job);
+        const Decoded back = decode({file.data});
+        CHECK(back.sound != nullptr && back.sound->frames() == wild.size());
+        if (codec == Codec::Flac) CHECK(back.sound->samples[50] == 0 && back.sound->samples[150] == 32767 && back.sound->samples[250] == -32768 && back.sound->samples[350] == 32767);
+
+        job.limit = 200;
+        CHECK(encode(job).error == "sound: too long" && encode(job).data.empty());
+        job.limit = 1 << 24;
+        const std::atomic<bool> stop{true};
+        job.stop = &stop;
+        CHECK(encode(job).error == "stopped");
+        job.stop = nullptr;
+        for (const float quality : {-1.0f, 11.0f, std::numeric_limits<float>::quiet_NaN()}) {
+            job.quality = quality;
+            CHECK(!encode(job).error.empty());
+        }
+        job.quality = 5;
+        job.channels = codec == Codec::Flac ? 9 : 3;
+        CHECK(!encode(job).error.empty());
+        job.channels = 2;
+        job.data = job.data.substr(1);
+        CHECK(!encode(job).error.empty());
+        job.data = {};
+        CHECK(encode(job).error == "sound: there is nothing in it");
+        job.data = "12345678";
+        job.rate = 999;
+        CHECK(!encode(job).error.empty());
+        // Vorbis has a range of its own
+        for (const std::uint32_t rate : {1000u, 7999u, 200001u, 768000u}) {
+            job.rate = rate;
+            CHECK(encode(job).error.empty() || codec == Codec::Vorbis);
+        }
+    }
+
+    // 30 kHz does not come back as another tone when Opus gets less than that
+    std::vector<std::int16_t> high(96000);
+    for (std::size_t i = 0; i < high.size(); ++i) high[i] = static_cast<std::int16_t>(16000 * std::sin(2 * 3.14159265358979 * 30000 * static_cast<double>(i) / 96000));
+    const std::string data = bytes_of(high);
+    EncodeJob job;
+    job.data = data;
+    job.rate = 96000;
+    job.codec = Codec::Opus;
+    const Encoded file = encode(job);
+    const Decoded back = decode({file.data});
+    int loudest = 0;
+    if (back.sound != nullptr) {
+        // it starts and ends with a click
+        for (std::size_t i = 12000; i < 36000; ++i) loudest = std::max(loudest, std::abs(int{back.sound->samples[i]}));
+    }
+    CHECK(back.sound != nullptr && loudest < 20);
+    CHECK(find_codec("opus") == Codec::Opus && !find_codec("mp3") && find_samples("int24") == Samples::Int24 && !find_samples("int8"));
 }
 
 // Sounds without a place are what they were, at any rate and speed.
@@ -530,6 +710,19 @@ void runtime() {
     const Id bad = runtime.decode_audio("RIFF");
     CHECK(wait(bad, Type::Result)->failed && runtime.find_sound(bad) == nullptr);
 
+    // a file, no sound
+    EncodeJob job;
+    std::string input(20000, 'a');
+    job.data = input;
+    const Id encoded = runtime.encode_audio(job);
+    input.assign(input.size(), 'b');
+    const lucid::Event *result = wait(encoded, Type::Result);
+    CHECK(!result->failed && result->sound == nullptr && runtime.find_sound(encoded) == nullptr);
+    const Decoded back = decode({result->data});
+    CHECK(back.sound != nullptr && back.sound->samples == std::vector<std::int16_t>(10000, 0x6161));
+    job.channels = 9;
+    CHECK(wait(runtime.encode_audio(job), Type::Result)->failed);
+
     Settings settings;
     settings.output = Output::Silent;
     const Id scene = runtime.open_audio(settings), other = runtime.open_audio(offline());
@@ -648,6 +841,27 @@ int print(const char *name) {
     return 0;
 }
 
+int convert(const char *codec, const char *name, float quality) {
+    const std::string data = file(name);
+    const Decoded sound = decode({data});
+    EncodeJob job;
+    if (sound.sound == nullptr || !find_codec(codec)) return std::fprintf(stderr, "%s\n", sound.error.c_str()), 1;
+    job.data = {reinterpret_cast<const char *>(sound.sound->samples.data()), sound.sound->size()};
+    job.rate = sound.sound->rate;
+    job.channels = sound.sound->channels;
+    job.codec = *find_codec(codec);
+    job.quality = quality;
+    const auto start = Clock::now();
+    const Encoded result = encode(job);
+    if (!result.error.empty()) return std::fprintf(stderr, "%s\n", result.error.c_str()), 1;
+#if defined(_WIN32)
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    std::fprintf(stderr, "%zu bytes, %.1f ms\n", result.data.size(), std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    std::fwrite(result.data.data(), 1, result.data.size(), stdout);
+    return 0;
+}
+
 int listen(const char *name) {
     const std::string data = file(name);
     const Decoded result = decode({data});
@@ -672,9 +886,10 @@ int listen(const char *name) {
 int main(int argc, char **argv) {
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
     if (argc > 2 && std::strcmp(argv[1], "--decode") == 0) return print(argv[2]);
+    if (argc > 3 && std::strcmp(argv[1], "--encode") == 0) return convert(argv[2], argv[3], argc > 4 ? std::strtof(argv[4], nullptr) : 5);
     if (argc > 2 && std::strcmp(argv[1], "--play") == 0) return listen(argv[2]);
     const std::pair<const char *, void (*)()> tests[] = {
-        {"decoding", decoding}, {"playing", playing}, {"limiter", limiter}, {"directions", directions}, {"walls", walls},
+        {"decoding", decoding}, {"encoding", encoding}, {"playing", playing}, {"limiter", limiter}, {"directions", directions}, {"walls", walls},
         {"reverb", reverb},     {"crowd", crowd},     {"meshes", meshes},   {"devices", devices}, {"runtime", runtime},
     };
     for (const auto &[label, test] : tests) {

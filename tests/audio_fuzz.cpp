@@ -1,4 +1,4 @@
-// libFuzzer for sounds and meshes: every server can send such files to its players. Start it with a few short sounds.
+// libFuzzer for sounds, encoders and meshes: every server can send such files to its players. Start it with a few short sounds.
 // cmake --preset fuzz && cmake --build --preset fuzz && build/fuzz/audio_fuzz -max_total_time=60 -max_len=8192 corpus tests/sounds
 #include "../src/core/audio.hpp"
 
@@ -67,12 +67,44 @@ void mesh(const std::uint8_t *input, std::size_t size) {
     scene->changed.wait(lock, [&] { return scene->done == trace; });
 }
 
+// Any samples have to give a file that can be read again. The last bytes say how to store them.
+void write(const std::uint8_t *input, std::size_t size) {
+    if (size < 5) return;
+    size -= 4;
+    const std::uint8_t *options = input + size;
+    constexpr std::uint32_t rates[] = {1000, 8000, 11025, 22050, 44100, 48000, 96000, 767999};
+    EncodeJob job;
+    job.codec = static_cast<Codec>(options[0] % 3);
+    job.samples = static_cast<Samples>(options[1] % 5);
+    job.rate = rates[options[2] % 8];
+    job.channels = 1 + options[2] / 8 % (job.codec == Codec::Flac ? 8 : 2);
+    job.quality = static_cast<float>(options[3] % 11);
+    const std::size_t bytes = job.samples == Samples::Uint8 ? 1 : job.samples == Samples::Int16 ? 2 : job.samples == Samples::Int24 ? 3 : 4;
+    job.data = {reinterpret_cast<const char *>(input), size / (bytes * job.channels) * bytes * job.channels};
+    if (job.data.empty()) return;
+    const Encoded file = encode(job);
+    if (!file.error.empty()) {
+        // not every rate
+        if (job.codec != Codec::Vorbis) std::abort();
+        return;
+    }
+    const Decoded back = decode({file.data});
+    if (back.sound == nullptr) std::abort();
+    const std::size_t frames = job.data.size() / (bytes * job.channels);
+    const std::size_t expected = job.codec == Codec::Opus ? (frames * 48000 + job.rate - 1) / job.rate : frames;
+    if (back.sound->frames() != expected) std::abort();
+}
+
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *input, std::size_t size) {
     if (size == 0) return 0;
     if (input[size - 1] % 8 == 0) {
         mesh(input, size - 1 == 0 ? 1 : size - 1);
+        return 0;
+    }
+    if (input[size - 1] % 8 == 1) {
+        write(input, size - 1);
         return 0;
     }
     DecodeJob job;

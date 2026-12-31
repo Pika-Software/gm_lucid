@@ -13,6 +13,10 @@ QUESTIONS = [
     ("surely-not-there-lucid.com", 1), (".", 2),
 ]
 
+# SERVFAIL, NOTIMP, REFUSED: some DNS servers do not answer every type, the ones of GitHub runners none of DNSSEC
+REFUSALS = (2, 4, 5)
+MOST_REFUSED = 4
+
 
 def same(text):
     # Cloudflare writes some types in its own way: other cases, brackets around hashes, no last dot
@@ -44,13 +48,19 @@ def main():
     except OSError as error:
         print("skipped, no internet:", error)
         return 77
-    failed = 0
+    failed = refused = 0
     with ThreadPoolExecutor(8) as pool:
         for question, expected, got in pool.map(compare, QUESTIONS):
+            if expected != got and got[0] in REFUSALS and not got[1]:
+                refused += 1
+                print(*question, "not answered by the DNS server of this system, code", got[0])
+                continue
             good = expected == got
             failed += not good
             print(*question, "ok" if good else f"DIFFERENT\n  https: {expected}\n  ours:  {got}")
-    return 1 if failed else 0
+    if refused > MOST_REFUSED:
+        print("too many questions without an answer:", refused)
+    return 1 if failed or refused > MOST_REFUSED else 0
 
 
 sys.exit(main())

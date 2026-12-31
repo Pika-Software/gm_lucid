@@ -309,7 +309,7 @@ bool slow_client(std::uint64_t timeout_ms) {
         end = passed();
         got_at_end = got;
     };
-    for (std::size_t allowed = 0; got < body.size() && passed() < 10000;) {
+    for (std::size_t allowed = 0; got <= body.size() && passed() < 10000;) {  // the headers count too
         allowed += 1 << 20;
         site.until([&] { look(); return false; }, 40);
         while (got < allowed) {

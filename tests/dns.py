@@ -13,8 +13,10 @@ QUESTIONS = [
     ("surely-not-there-lucid.com", 1), (".", 2),
 ]
 
+# Also no answer at all, twice: the one of macOS runners is silent about the long TXT records of cloudflare.com.
 # SERVFAIL, NOTIMP, REFUSED: some DNS servers do not answer every type, the ones of GitHub runners none of DNSSEC
-REFUSALS = (2, 4, 5)
+TIMEOUT = "error Timeout while contacting DNS servers"
+REFUSALS = (2, 4, 5, TIMEOUT)
 MOST_REFUSED = 4
 
 
@@ -51,9 +53,11 @@ def main():
     failed = refused = 0
     with ThreadPoolExecutor(8) as pool:
         for question, expected, got in pool.map(compare, QUESTIONS):
+            if got[0] == TIMEOUT:
+                got = ours(*question)
             if expected != got and got[0] in REFUSALS and not got[1]:
                 refused += 1
-                print(*question, "not answered by the DNS server of this system, code", got[0])
+                print(*question, "not answered by the DNS server of this system:", got[0])
                 continue
             good = expected == got
             failed += not good

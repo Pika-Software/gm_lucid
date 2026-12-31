@@ -330,12 +330,20 @@ bool is_wine() {
 #endif
 }
 
+// macOS also tells what happened shortly before the watch, and it comes late.
+void settle(Game &game) {
+#if defined(__APPLE__)
+    while (game.next(1000).type == Event::Type::Change) {}
+#endif
+    CHECK(game.next(100).type == Event::Type::Data);
+}
+
 void test_watch() {
     Game game;
     fs::create_directories(game.root / "lua/one");
     fs::create_directories(game.root / "lua/two");
     const Id id = game.runtime.watch({"lua/One", "lua/two", "lua/missing"});
-    CHECK(game.next(100).type == Event::Type::Data);
+    settle(game);
     game.put("lua/one/a.lua", "1");
     game.put("lua/two/b.lua", "2");
     std::set<std::string> names;
@@ -344,6 +352,7 @@ void test_watch() {
         names.insert(event.data);
     }
     CHECK(names == std::set<std::string>({"a.lua", "b.lua"}));
+    if (names.size() != 2) for (const std::string &name : names) std::printf("  changed: '%s'\n", name.c_str());
     for (int i = 0; i < 100; ++i) game.put("lua/one/a.lua", std::to_string(i));
     int changes = 0;
     while (game.next(200).type == Event::Type::Change) ++changes;
@@ -369,7 +378,7 @@ void test_watch_own() {
     Game game;
     fs::create_directories(game.root / "lua/one");
     const Id data = game.runtime.watch({"data"});
-    CHECK(game.next(100).type == Event::Type::Data);
+    settle(game);
     game.start(Operation::Write, "data/own.txt", "x");
     bool changed = false;
     for (Event event = game.next(500); event.type != Event::Type::Data; event = game.next(200)) {

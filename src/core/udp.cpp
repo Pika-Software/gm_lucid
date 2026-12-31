@@ -48,6 +48,13 @@ ListenResult Udp::open(Id id, const UdpOptions &options, std::shared_ptr<Link> l
     for (const std::string &group : options.groups) {
         if (status == 0) status = uv_udp_set_membership(&socket->handle, group.c_str(), nullptr, UV_JOIN_GROUP);
     }
+#if defined(__APPLE__)
+    // there the buffer is also the limit of one datagram, 9216 bytes if nobody asks for more
+    if (status == 0) {
+        int room = 2 * static_cast<int>(Runtime::kMaxDatagram);
+        uv_send_buffer_size(reinterpret_cast<uv_handle_t *>(&socket->handle), &room);
+    }
+#endif
     if (status == 0) {
         status = uv_udp_recv_start(&socket->handle, [](uv_handle_t *handle, std::size_t, uv_buf_t *buffer) {
             // one datagram after another, so all sockets share it

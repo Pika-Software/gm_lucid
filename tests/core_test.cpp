@@ -116,6 +116,43 @@ void large() {
     CHECK(first <= Runtime::kMaxUnread + 64 * 1024);
 }
 
+// a slow peer gets everything that was sent before the end, small and large parts in their order
+void slow_peer() {
+    Runtime runtime, other;
+    const ListenResult listening = runtime.listen({"127.0.0.1", 0});
+    const Id reader = other.connect("127.0.0.1", listening.port, 5000);
+    const auto accepted = wait(runtime);
+    CHECK(accepted && accepted->type == Type::Accept && wait(other));
+    if (!accepted) return;
+    std::string sent;
+    for (int i = 0; i < 60; ++i) {
+        std::string part(i % 3 == 0 ? 1 : i % 3 == 1 ? 70000 : 600000, static_cast<char>('a' + i % 26));
+        part += std::to_string(i);
+        sent += part;
+        CHECK(runtime.send(accepted->peer, std::move(part)));
+    }
+    CHECK(runtime.close(accepted->peer, false));
+    std::string received;
+    const auto start = std::chrono::steady_clock::now();
+    bool ended = false;
+    while (!ended && std::chrono::steady_clock::now() - start < std::chrono::seconds(20)) {
+        // 4 MB/s
+        const double allowed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() * 4e6;
+        while (static_cast<double>(received.size()) < allowed && !ended) {
+            const auto event = other.poll();
+            if (!event) break;
+            received += event->data;
+            ended = event->type != Type::Data;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(received == sent);
+    CHECK(std::chrono::steady_clock::now() - start > std::chrono::milliseconds(2500));
+    CHECK(other.close(reader, false));
+    const auto closed = wait(runtime);
+    CHECK(closed && closed->type == Type::Close && closed->data.empty());
+}
+
 // writing to a peer that is gone must not kill the process with SIGPIPE
 void dead_peer() {
     Runtime runtime;
@@ -232,7 +269,7 @@ void hardware() {
 
 int main(int argc, char **argv) {
     const std::pair<const char *, void (*)()> tests[] = {
-        {"echo", echo}, {"half_close", half_close}, {"large", large}, {"dead_peer", dead_peer}, {"refused", refused},
+        {"echo", echo}, {"half_close", half_close}, {"large", large}, {"slow_peer", slow_peer}, {"dead_peer", dead_peer}, {"refused", refused},
         {"name", name}, {"limit", limit}, {"close_before_accept", close_before_accept}, {"shutdown", shutdown}, {"hardware", hardware},
     };
     for (const auto &[label, test] : tests) {

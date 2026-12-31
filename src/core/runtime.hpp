@@ -180,6 +180,7 @@ class Runtime {
 public:
     static constexpr std::size_t kMaxUnread = 4 * 1024 * 1024;
     static constexpr std::uint64_t kLingerMs = 2000;
+    static constexpr int kStuckLooks = 5;  // each kLingerMs: Windows tells about sent data only every few hundred KiB
 
     Runtime();
     ~Runtime();

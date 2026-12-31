@@ -39,7 +39,7 @@ struct Runtime::Socket {
     bool local = false;  // `pipe`
     uv_timer_t timer{};
     uv_connect_t connecting{};
-    uv_shutdown_t shutdown{};
+    Outbox outbox{&stream};
     int handles = 0;
 
     Runtime *runtime = nullptr;
@@ -50,6 +50,7 @@ struct Runtime::Socket {
     bool ended = false;     // the peer sent everything
     bool flushed = false;   // our side is shut down
     std::size_t queued = static_cast<std::size_t>(-1);  // lingering: unsent bytes at the last look
+    int looks = 0;  // since that got less
 
     // listener
     Id server = 0;          // connection: its listener
@@ -399,7 +400,7 @@ bool Runtime::send(Id id, std::string data) {
             return;
         }
         const std::size_t size = data.size();
-        const int status = write_all(&socket->stream, std::move(data), [this, socket, link, size](int code) {
+        const int status = socket->outbox.write(std::move(data), [this, socket, link, size](int code) {
             link->unsent -= size;
             if (code != 0) finish(socket, describe(code));
         });
@@ -906,12 +907,10 @@ void Runtime::end_socket(Id id, bool abort) {
     // Closing with unread input would reset the connection and the peer could lose the answer: send everything, tell the
     // peer that we are done, then read and drop until it closes too or the time is over.
     socket->state = Socket::State::Lingering;
-    socket->shutdown.data = socket;
-    const int status = uv_shutdown(&socket->shutdown, &socket->stream, [](uv_shutdown_t *request, int code) {
-        auto *owner = static_cast<Socket *>(request->data);
+    const int status = socket->outbox.shutdown([this, socket](int code) {
         if (code == UV_ECANCELED) return;
-        owner->flushed = true;
-        owner->runtime->try_finish_linger(owner);
+        socket->flushed = true;
+        try_finish_linger(socket);
     });
     if (status != 0) {
         finish(socket, {});
@@ -921,10 +920,11 @@ void Runtime::end_socket(Id id, bool abort) {
     uv_timer_start(&socket->timer, [](uv_timer_t *timer) {
         auto *late = static_cast<Socket *>(timer->data);
         // a slow peer that still takes data gets more time
-        const std::size_t queued = uv_stream_get_write_queue_size(&late->stream);
-        if (!late->flushed && queued != 0 && queued < late->queued) {
+        const std::size_t queued = late->outbox.queued();
+        if (!late->flushed && queued != 0) {
+            if (queued < late->queued) late->looks = 0;
             late->queued = queued;
-            return;
+            if (++late->looks < kStuckLooks) return;
         }
         late->runtime->finish(late, {});
     }, kLingerMs, kLingerMs);

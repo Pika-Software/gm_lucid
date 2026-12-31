@@ -14,6 +14,7 @@ namespace lucid {
 namespace {
 
 constexpr std::uint64_t kLingerMs = 2000;
+constexpr std::uint64_t kStuckMs = 10000;  // the same with unsent data: Windows tells about it only every few hundred KiB
 constexpr std::uint64_t kPingMs = 30000;       // to WebSockets, two without any sign of life are too many
 constexpr std::uint64_t kCloseMs = 10000;      // for the answer to our Close frame
 constexpr std::size_t kMaxHeaders = 128;
@@ -129,7 +130,7 @@ struct HttpServer::Connection {
 
     uv_tcp_t tcp{};
     uv_timer_t timer{};
-    uv_shutdown_t shutdown{};
+    Outbox outbox{reinterpret_cast<uv_stream_t *>(&tcp)};
     int handles = 2;
     HttpServer *server = nullptr;
     Listener *listener = nullptr;  // nothing once it is closed
@@ -172,7 +173,7 @@ struct HttpServer::Connection {
 
     static Connection *of(llhttp_t *parser) { return static_cast<Connection *>(parser->data); }
 
-    std::uint64_t sent() const { return given - uv_stream_get_write_queue_size(reinterpret_cast<const uv_stream_t *>(&tcp)); }
+    std::uint64_t sent() const { return given - outbox.queued(); }
 
     void hold(std::size_t size) {
         held += size;
@@ -189,7 +190,7 @@ struct HttpServer::Connection {
 
     void on_timer() {
         const std::uint64_t now_sent = sent();
-        const bool waits = uv_stream_get_write_queue_size(reinterpret_cast<const uv_stream_t *>(&tcp)) != 0;
+        const bool waits = outbox.queued() != 0;
         const bool stuck = waits && now_sent == last_sent;
         last_sent = now_sent;
         switch (state) {
@@ -215,7 +216,7 @@ struct HttpServer::Connection {
             }
             return;
         case State::Lingering:
-            if (waits && !stuck) start_timer(kLingerMs);
+            if (waits && !stuck) start_timer(kStuckMs);
             else destroy({});
             return;
         case State::Closed: return;
@@ -528,7 +529,7 @@ struct HttpServer::Connection {
     }
 
     void check_flushed() {
-        if (state != State::Answering || uv_stream_get_write_queue_size(reinterpret_cast<uv_stream_t *>(&tcp)) != 0) return;
+        if (state != State::Answering || outbox.queued() != 0) return;
         let_go();
         release({});
         next();
@@ -608,7 +609,7 @@ struct HttpServer::Connection {
             return;
         }
         given += data.size();
-        const int status = write_all(reinterpret_cast<uv_stream_t *>(&tcp), std::move(data), [this, to = link, counted](int code) {
+        const int status = outbox.write(std::move(data), [this, to = link, counted](int code) {
             if (counted != 0) to->unsent -= counted;
             if (state == State::Closed) return;
             if (code != 0) broken(describe(code));
@@ -649,17 +650,17 @@ struct HttpServer::Connection {
         release({});
         let_go();
         state = State::Lingering;
-        shutdown.data = this;
-        const int status = uv_shutdown(&shutdown, reinterpret_cast<uv_stream_t *>(&tcp), [](uv_shutdown_t *request, int code) {
-            auto *self = static_cast<Connection *>(request->data);
-            if (self->state != State::Closed && (code != 0 || self->eof)) self->destroy({});
+        const int status = outbox.shutdown([this](int code) {
+            if (state == State::Closed) return;
+            if (code != 0 || eof) destroy({});
+            else start_timer(kLingerMs);
         });
         if (status != 0) {
             destroy({});
             return;
         }
         last_sent = sent();
-        start_timer(kLingerMs);
+        start_timer(outbox.queued() == 0 ? kLingerMs : kStuckMs);
         if (stopped) start_reading();
     }
 

@@ -42,41 +42,115 @@ std::pair<std::string, int> local_of(const uv_tcp_t *tcp) {
     return from_address(address);
 }
 
-int write_all(uv_stream_t *stream, std::string data, std::function<void(int code)> done) {
-    constexpr std::size_t kPiece = 64 * 1024;
-    struct Write {
-        std::string data;
-        std::function<void(int code)> done;
-        std::vector<uv_write_t> requests;
-        std::size_t waiting = 0;
-        int error = 0;
-    };
-    auto write = std::make_unique<Write>();
-    write->data = std::move(data);
-    write->done = std::move(done);
-    write->requests.resize(std::max<std::size_t>(1, (write->data.size() + kPiece - 1) / kPiece));
-    for (std::size_t i = 0; i < write->requests.size(); ++i) {
-        const std::size_t start = i * kPiece;
-        const uv_buf_t buffer = uv_buf_init(write->data.data() + start, static_cast<unsigned int>(std::min(kPiece, write->data.size() - start)));
-        write->requests[i].data = write.get();
-        const int status = uv_write(&write->requests[i], stream, &buffer, 1, [](uv_write_t *request, int code) {
-            auto *owner = static_cast<Write *>(request->data);
-            // on Windows also what a peer that is gone causes. Who closed the stream does not care about the code.
-            if (code == UV_ECANCELED) code = UV_ECONNRESET;
-            if (owner->error == 0) owner->error = code;
-            if (--owner->waiting != 0) return;
-            const std::unique_ptr<Write> last(owner);
-            last->done(last->error);
+struct Outbox::Piece {
+    uv_write_t request{};
+    Outbox *outbox;
+    Item *item;  // a deque does not move its items
+    std::size_t size;
+};
+
+namespace {
+
+constexpr std::size_t kPiece = 64 * 1024;
+constexpr std::size_t kMostGiven = 4 * kPiece;  // more is not faster on Windows, less is
+
+}  // namespace
+
+std::size_t Outbox::queued() const { return left_ + uv_stream_get_write_queue_size(stream_); }
+
+int Outbox::write(std::string data, Done done) {
+    if (error_ != 0) return error_;
+    left_ += data.size();
+    items_.push_back({std::move(data), std::move(done)});
+    feed();
+    if (error_ == 0 || pieces_ != 0) return 0;
+    // nothing is on the way, so this is the only one
+    items_.clear();
+    next_ = 0;
+    left_ = 0;
+    return error_;
+}
+
+void Outbox::feed() {
+    while (error_ == 0 && next_ < items_.size() && given_ < kMostGiven && uv_is_closing(reinterpret_cast<uv_handle_t *>(stream_)) == 0) {
+        Item &item = items_[next_];
+        const std::size_t size = std::min(kPiece, item.data.size() - item.given);
+        auto piece = std::make_unique<Piece>();
+        piece->request.data = piece.get();
+        piece->outbox = this;
+        piece->item = &item;
+        piece->size = size;
+        const uv_buf_t buffer = uv_buf_init(item.data.data() + item.given, static_cast<unsigned int>(size));
+        const int status = uv_write(&piece->request, stream_, &buffer, 1, [](uv_write_t *request, int code) {
+            const std::unique_ptr<Piece> written(static_cast<Piece *>(request->data));
+            written->outbox->written(*written->item, written->size, code);
         });
         if (status != 0) {
-            if (write->waiting == 0) return status;
-            write->error = status;
-            break;
+            error_ = status;
+            return;
         }
-        ++write->waiting;
+        piece.release();  // the callback deletes it
+        ++pieces_;
+        ++item.waiting;
+        item.given += size;
+        given_ += size;
+        left_ -= size;
+        if (item.given == item.data.size()) {
+            item.complete = true;
+            ++next_;
+        }
     }
-    write.release();  // the last callback deletes it
-    return 0;
+}
+
+void Outbox::written(Item &item, std::size_t size, int code) {
+    --pieces_;
+    --item.waiting;
+    given_ -= size;
+    // On Windows a peer that is gone is also "canceled". Who closed the stream does not care about the code.
+    if (code == UV_ECANCELED) code = UV_ECONNRESET;
+    if (error_ == 0) error_ = code;
+    feed();
+
+    // First everything here gets right: what is called can write again or close the stream.
+    std::vector<Done> finished;
+    const bool over = pieces_ == 0 && (error_ != 0 || uv_is_closing(reinterpret_cast<uv_handle_t *>(stream_)) != 0);
+    if (over && error_ == 0) error_ = UV_ECONNRESET;
+    while (!items_.empty() && (over || (items_.front().complete && items_.front().waiting == 0))) {
+        finished.push_back(std::move(items_.front().done));
+        items_.pop_front();
+        if (next_ != 0) --next_;
+    }
+    if (over) left_ = 0;
+    const int error = error_;
+    Done shut;
+    if (shutting_ && next_ == items_.size() && uv_is_closing(reinterpret_cast<uv_handle_t *>(stream_)) == 0) {
+        shutting_ = false;
+        const int status = error != 0 ? error : start_shutdown();
+        if (status != 0) {
+            shut = std::move(shut_);
+            code = status;
+        }
+    }
+    for (const Done &done : finished) done(error);
+    if (shut) shut(code);
+}
+
+int Outbox::shutdown(Done done) {
+    if (error_ != 0) return error_;
+    shut_ = std::move(done);
+    if (next_ < items_.size()) {
+        shutting_ = true;
+        return 0;
+    }
+    return start_shutdown();
+}
+
+int Outbox::start_shutdown() {
+    request_.data = this;
+    return uv_shutdown(&request_, stream_, [](uv_shutdown_t *request, int code) {
+        const Done done = std::move(static_cast<Outbox *>(request->data)->shut_);
+        done(code);
+    });
 }
 
 }  // namespace lucid

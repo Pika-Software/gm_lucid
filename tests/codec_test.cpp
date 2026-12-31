@@ -334,7 +334,7 @@ void memory() {
     CHECK(started > 10 && refused > 10);
     // nobody polls: the threads stop soon after the limit, each may still add one result
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(120);  // ThreadSanitizer is slow
     while (done < started && std::chrono::steady_clock::now() < limit) {
         const auto event = runtime.poll();
         if (!event) {

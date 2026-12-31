@@ -1,5 +1,9 @@
 #include "net.hpp"
 
+#include <algorithm>
+#include <memory>
+#include <vector>
+
 namespace lucid {
 
 std::string describe(int status) { return std::string(uv_strerror(status)) + " (" + uv_err_name(status) + ")"; }
@@ -36,6 +40,43 @@ std::pair<std::string, int> local_of(const uv_tcp_t *tcp) {
     int size = sizeof(address);
     if (uv_tcp_getsockname(tcp, reinterpret_cast<sockaddr *>(&address), &size) != 0) return {"", 0};
     return from_address(address);
+}
+
+int write_all(uv_stream_t *stream, std::string data, std::function<void(int code)> done) {
+    constexpr std::size_t kPiece = 64 * 1024;
+    struct Write {
+        std::string data;
+        std::function<void(int code)> done;
+        std::vector<uv_write_t> requests;
+        std::size_t waiting = 0;
+        int error = 0;
+    };
+    auto write = std::make_unique<Write>();
+    write->data = std::move(data);
+    write->done = std::move(done);
+    write->requests.resize(std::max<std::size_t>(1, (write->data.size() + kPiece - 1) / kPiece));
+    for (std::size_t i = 0; i < write->requests.size(); ++i) {
+        const std::size_t start = i * kPiece;
+        const uv_buf_t buffer = uv_buf_init(write->data.data() + start, static_cast<unsigned int>(std::min(kPiece, write->data.size() - start)));
+        write->requests[i].data = write.get();
+        const int status = uv_write(&write->requests[i], stream, &buffer, 1, [](uv_write_t *request, int code) {
+            auto *owner = static_cast<Write *>(request->data);
+            // on Windows also what a peer that is gone causes. Who closed the stream does not care about the code.
+            if (code == UV_ECANCELED) code = UV_ECONNRESET;
+            if (owner->error == 0) owner->error = code;
+            if (--owner->waiting != 0) return;
+            const std::unique_ptr<Write> last(owner);
+            last->done(last->error);
+        });
+        if (status != 0) {
+            if (write->waiting == 0) return status;
+            write->error = status;
+            break;
+        }
+        ++write->waiting;
+    }
+    write.release();  // the last callback deletes it
+    return 0;
 }
 
 }  // namespace lucid

@@ -129,6 +129,7 @@ void dead_peer() {
     int closed = 0;
     while (auto event = wait(runtime, 200)) closed += event->type == Type::Close;
     CHECK(closed == 2);
+    CHECK(!runtime.send(pair.peer, "x"));
 }
 
 void refused() {

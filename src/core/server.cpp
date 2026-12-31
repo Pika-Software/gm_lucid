@@ -127,13 +127,6 @@ struct HttpServer::Connection {
         Closed
     };
 
-    struct Write {
-        uv_write_t request{};
-        std::string data;
-        std::shared_ptr<Link> link;
-        std::size_t counted;  // in Link::unsent
-    };
-
     uv_tcp_t tcp{};
     uv_timer_t timer{};
     uv_shutdown_t shutdown{};
@@ -608,29 +601,21 @@ struct HttpServer::Connection {
 
     // --- the end
 
+    // `counted` is in Link::unsent
     void write(std::string data, std::size_t counted = 0) {
         if (state == State::Closed) {
             if (counted != 0) link->unsent -= counted;
             return;
         }
-        auto *one = new Write;
-        one->request.data = one;
-        one->data = std::move(data);
-        one->link = link;
-        one->counted = counted;
-        given += one->data.size();
-        const uv_buf_t buffer = uv_buf_init(one->data.data(), static_cast<unsigned int>(one->data.size()));
-        const int status = uv_write(&one->request, reinterpret_cast<uv_stream_t *>(&tcp), &buffer, 1, [](uv_write_t *request, int code) {
-            const std::unique_ptr<Write> done(static_cast<Write *>(request->data));
-            if (done->counted != 0) done->link->unsent -= done->counted;
-            auto *self = static_cast<Connection *>(request->handle->data);
-            if (self->state == State::Closed) return;
-            if (code != 0) self->broken(describe(code));
-            else self->check_flushed();
+        given += data.size();
+        const int status = write_all(reinterpret_cast<uv_stream_t *>(&tcp), std::move(data), [this, to = link, counted](int code) {
+            if (counted != 0) to->unsent -= counted;
+            if (state == State::Closed) return;
+            if (code != 0) broken(describe(code));
+            else check_flushed();
         });
         if (status != 0) {
-            if (counted != 0) one->link->unsent -= counted;
-            delete one;
+            if (counted != 0) link->unsent -= counted;
             broken(describe(status));
             return;
         }

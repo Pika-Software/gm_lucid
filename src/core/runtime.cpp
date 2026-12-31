@@ -92,12 +92,6 @@ bool is_left_over([[maybe_unused]] const std::string &path) {
 #endif
 }
 
-struct Write {
-    uv_write_t request{};
-    std::string data;
-    std::shared_ptr<Link> link;
-};
-
 }  // namespace
 
 Runtime::Runtime() : read_buffer_(64 * 1024) {
@@ -404,20 +398,13 @@ bool Runtime::send(Id id, std::string data) {
             link->unsent -= data.size();
             return;
         }
-        auto *write = new Write;
-        write->request.data = write;
-        write->data = std::move(data);
-        write->link = std::move(link);
-        const uv_buf_t buffer = uv_buf_init(write->data.data(), static_cast<unsigned int>(write->data.size()));
-        const int status = uv_write(&write->request, &socket->stream, &buffer, 1, [](uv_write_t *request, int code) {
-            std::unique_ptr<Write> done(static_cast<Write *>(request->data));
-            done->link->unsent -= done->data.size();
-            auto *owner = static_cast<Socket *>(request->handle->data);
-            if (code != 0 && code != UV_ECANCELED) owner->runtime->finish(owner, describe(code));
+        const std::size_t size = data.size();
+        const int status = write_all(&socket->stream, std::move(data), [this, socket, link, size](int code) {
+            link->unsent -= size;
+            if (code != 0) finish(socket, describe(code));
         });
         if (status != 0) {
-            write->link->unsent -= write->data.size();
-            delete write;
+            link->unsent -= size;
             finish(socket, describe(status));
         }
     });

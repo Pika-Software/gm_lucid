@@ -312,6 +312,30 @@ void late() {
     }
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
 
+    // a slow client gets everything, it only has to go on
+    {
+        const std::string body(24 << 20, 's');
+        site.handler = [&](Event &event) { site.answer(event.peer, 200, body); };
+        Runtime slow;
+        const Id reader = slow.connect("127.0.0.1", site.port, 5000);
+        while (!slow.poll()) nap();
+        slow.send(reader, "GET /slow HTTP/1.1\r\nHost: a\r\n\r\n");
+        std::size_t got = 0;
+        const auto begin = std::chrono::steady_clock::now();
+        for (std::size_t allowed = 0; got < body.size() && std::chrono::steady_clock::now() - begin < std::chrono::seconds(10);) {
+            allowed += 1 << 20;
+            site.until([] { return false; }, 40);
+            while (got < allowed) {
+                const auto event = slow.poll();
+                if (!event) break;
+                got += event->data.size();
+            }
+        }
+        CHECK(got > body.size() && std::chrono::steady_clock::now() - begin > std::chrono::milliseconds(3 * 300));
+        site.until([] { return false; }, 100);
+        CHECK(site.closed[site.requests.back().peer].empty());
+    }
+
     // an answer may take long to make, but not to read: nobody polls the client
     Runtime stalled;
     const Id reader = stalled.connect("127.0.0.1", site.port, 5000);
@@ -320,6 +344,7 @@ void late() {
     stalled.send(reader, "GET /big HTTP/1.1\r\nHost: a\r\n\r\n");
     CHECK(site.until([&] { return !site.requests.empty() && site.closed.count(site.requests.back().peer) == 1 && site.requests.back().request->target == "/big"; }, 8000));
     CHECK(has(site.closed[site.requests.back().peer], "does not take"));
+    if (!has(site.closed[site.requests.back().peer], "does not take")) std::printf("  closed with: '%s'\n", site.closed[site.requests.back().peer].c_str());
 }
 
 void full() {

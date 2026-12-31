@@ -1,4 +1,4 @@
-# Images. Also used by modules/vtf. Files of any server get into these decoders: Wuffs is checked for memory errors by its compiler.
+# Images. Also used by modules/image. Files of any server get into these decoders: Wuffs is checked for memory errors by its compiler.
 set(WUFFS_COMMIT 04a296e3ba98e00bcf0476f23a996e409eddc5c6)
 FetchContent_Declare(wuffs
     URL https://raw.githubusercontent.com/google/wuffs-mirror-release-c/${WUFFS_COMMIT}/release/c/wuffs-v0.4.c

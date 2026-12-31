@@ -1,8 +1,8 @@
-# vtf
+# image
 
 Texture converter for Garry's Mod: **VTF, PNG, JPEG, GIF and WebP** to each other, animated GIF / WebP / VTF frames included,
-with its own BC1 (DXT1) / BC3 (DXT5) encoder. Built as `texconv.wasm` for GMod's CEF (Chromium 86 feature set) and used by
-[DreamWork](https://github.com/Pika-Software/dreamwork) as the `vtf` worklet behind `std.Image`.
+with its own BC1 (DXT1) / BC3 (DXT5) encoder. Built as `image.wasm` for GMod's CEF (Chromium 86 feature set) and used by
+[DreamWork](https://github.com/Pika-Software/dreamwork) as the `image` worklet behind `std.Image`.
 
 The code is `src/core/image*.cpp` of lucid, the native module runs the same. PNG, GIF and JPEG are read by [Wuffs](https://github.com/google/wuffs),
 JPEG is written by [stb](https://github.com/nothings/stb), WebP is [libwebp](https://chromium.googlesource.com/webm/libwebp), VTF, DXT blocks and the writers of PNG and GIF are its own.
@@ -29,7 +29,7 @@ Without WebAssembly the worklet falls back to Lua: VTF only, DXT written as BGRA
 
 ## ABI
 
-One call per conversion, see [`glue/texconv.js`](glue/texconv.js) (the exact code the worklet evaluates in the page):
+One call per conversion, see [`glue/image.js`](glue/image.js) (the exact code the worklet evaluates in the page):
 
 - `tc_alloc(len) -> ptr`, `tc_free(ptr, len)`
 - `tc_convert(input, input_len, options, options_len) -> 0 | 1`: input is any supported file (format detected from its signature),
@@ -50,12 +50,12 @@ Headers claiming more than 16384 px per side or 512 MiB of frames are rejected b
 ## Build and test
 
 ```sh
-../../scripts/modules.sh vtf   # build and test
+../../scripts/modules.sh image   # build and test
 # or in the shell of `nix develop .#wasm` ( root of this repository ):
-npm test                 # builds dist/texconv.wasm, then the Node tests (ABI through the glue, Chromium 86 feature gate)
+npm test                 # builds dist/image.wasm, then the Node tests (ABI through the glue, Chromium 86 feature gate)
 tests/fixtures/make.sh   # regenerates fixtures (ImageMagick + make_vtf.py, written from the VTF spec)
 ```
 
-Live tests of `std.Image` in a running game live in DreamWork: `tests/image/run.py menu --wasm dist/texconv.wasm --gmod <garrysmod dir>`.
+Live tests of `std.Image` in a running game live in DreamWork: `tests/image/run.py menu --wasm dist/image.wasm --gmod <garrysmod dir>`.
 
-Releases of lucid contain `texconv.wasm`.
+Releases of lucid contain `image.wasm`.

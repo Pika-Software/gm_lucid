@@ -1,5 +1,5 @@
-// Lets the tests of modules/vtf run against the native code: it takes the place of the WebAssembly module.
-// Usage in modules/vtf: IMAGE_TEST=<image_test> node --import ../../tests/image_native.mjs --test "tests/*.test.js"
+// Lets the tests of modules/image run against the native code: it takes the place of the WebAssembly module.
+// Usage in modules/image: IMAGE_TEST=<image_test> node --import ../../tests/image_native.mjs --test "tests/*.test.js"
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";

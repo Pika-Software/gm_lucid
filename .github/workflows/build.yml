@@ -56,7 +56,7 @@ jobs:
       - run: cmake --preset fuzz
       - run: cmake --build --preset fuzz --parallel
       - run: mkdir corpus && build/fuzz/codec_fuzz -max_total_time=120 -max_len=4096 -fork=4 corpus
-      - run: mkdir corpus-image && build/fuzz/image_fuzz -max_total_time=120 -max_len=8192 -fork=4 corpus-image modules/vtf/tests/fixtures
+      - run: mkdir corpus-image && build/fuzz/image_fuzz -max_total_time=120 -max_len=8192 -fork=4 corpus-image modules/image/tests/fixtures
       - run: mkdir corpus-audio && build/fuzz/audio_fuzz -max_total_time=120 -max_len=8192 -fork=4 corpus-audio tests/sounds
       - run: mkdir corpus-physics && build/fuzz/physics_fuzz -max_total_time=120 -max_len=2048 -fork=4 corpus-physics
       - run: mkdir corpus-noise && build/fuzz/noise_fuzz -max_total_time=60 -max_len=128 -fork=4 corpus-noise
@@ -121,7 +121,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: [compress, crypto, lightcompiler, procedural, steamaudio, vtf]
+        module: [compress, crypto, image, lightcompiler, procedural, steamaudio]
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7.0.1

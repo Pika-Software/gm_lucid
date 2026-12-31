@@ -21,7 +21,7 @@ Any server a player joins can run Lua on their client, so the client is a build 
 - A connection stops reading at 4 MiB of data that Lua did not take yet.
 
 - Compression is zlib-ng ( DEFLATE ), lz4, liblzma and an own LZW, one-shot: `lucid.compress.process` right now or `lucid.compress.run` on up to 4 threads. Decoded output is limited, sizes in headers are never trusted for memory.
-- Images: `lucid.image.convert( data, options )` on the same threads: VTF, PNG, JPEG, GIF and WebP to each other, animations included, and to raw pixels. It is the code of `modules/vtf` with the same options ( JSON ), see its README. The event is `"result", id, output, 0` or `"result", id, nil, error`. An output of more than 512 MiB is refused.
+- Images: `lucid.image.convert( data, options )` on the same threads: VTF, PNG, JPEG, GIF and WebP to each other, animations included, and to raw pixels. It is the code of `modules/image` with the same options ( JSON ), see its README. The event is `"result", id, output, 0` or `"result", id, nil, error`. An output of more than 512 MiB is refused.
 - Sounds: `lucid.audio` has Steam Audio with an own mixer, the output to the sound card and decoders for WAV, AIFF, MP3, FLAC, Ogg Vorbis and Ogg Opus. Nothing records. Axes and units are the ones of the game. All of it runs on other threads: the sound card asks a mixer, a second thread follows walls and distances every 15 ms and the room around the listener every 100 ms.
   - `open( options? )` makes a scene: `"ready", id, output`, then `"close", id, error?` if it fails or after `close( scene )`. The output is `device`, `silent` or `none`, where only `render( scene, frames )` moves the time and returns the samples. That is the default on servers.
   - `decode( data )` answers with `"result", id, seconds, channels, rate`, then `id` is the sound until `free( sound )`.
@@ -75,7 +75,7 @@ Most players have no binary modules, so Dreamwork runs the same work as WebAssem
 | `modules/procedural` | `procedural.wasm`, `.aot` | noise and scatter |
 | `modules/shadercompiler` | `vkd3d-shader.wasm` | HLSL compiler, `lucid_shader` is made of it |
 | `modules/steamaudio` | `steam_audio_gmod.wasm`, `.aot`, `steam_audio_native.wasm` | Steam Audio |
-| `modules/vtf` | `texconv.wasm` | VTF, PNG, JPEG, GIF, WebP |
+| `modules/image` | `image.wasm` | VTF, PNG, JPEG, GIF, WebP |
 
 They stay separate files: a client loads only what it needs, and a crash in one does not touch the others. `scripts/modules.sh [name...]` builds and tests them at the same time into `dist/` ( needs Nix ). The `.aot` files are for [gm_wasm](https://github.com/unknown-gd/gm_wasm) on x86_64 servers.
 
@@ -88,7 +88,7 @@ cmake --build --preset linux64
 ctest --test-dir build/linux64
 ```
 
-The tests `websocket_python` and `server_python` need the Python package `websockets`, else that part is skipped. `crypto_vectors` runs the tests of `modules/crypto` with the native code: it needs Node.js and what `scripts/modules.sh crypto` downloads. `image_files` runs the ones of `modules/vtf`, with Node.js and ImageMagick.
+The tests `websocket_python` and `server_python` need the Python package `websockets`, else that part is skipped. `crypto_vectors` runs the tests of `modules/crypto` with the native code: it needs Node.js and what `scripts/modules.sh crypto` downloads. `image_files` runs the ones of `modules/image`, with Node.js and ImageMagick.
 
 `lucid_shader` is only built after `scripts/modules.sh shadercompiler`, which makes the C code for it. It needs GCC or clang. For Windows it is built with MinGW, also next to a module from MSVC.
 

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { load, parseFrames, buildFrames, magickFrames, fixture } from "./texconv.js";
+import { load, parseFrames, buildFrames, magickFrames, fixture } from "./image.js";
 
 const { convert } = await load();
 

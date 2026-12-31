@@ -1,5 +1,5 @@
 (function (x) {
-  // texconv.wasm ABI glue, an expression of `exports`: returns convert( base64 input, JSON options ) -> { ok, data (base64) | error }.
+  // image.wasm ABI glue, an expression of `exports`: returns convert( base64 input, JSON options ) -> { ok, data (base64) | error }.
   // One call per conversion, so the Lua side pays a single page round trip. ES5 for Chromium 86 / std.WASM `evaluate`.
   function b64d(s) { var b = atob(s), n = b.length, u = new Uint8Array(n); for (var i = 0; i < n; i++) u[i] = b.charCodeAt(i); return u; }
   function b64e(u) { var s = ""; for (var i = 0; i < u.length; i += 32768) s += String.fromCharCode.apply(null, u.subarray(i, i + 32768)); return btoa(s); }

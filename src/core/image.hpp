@@ -14,7 +14,7 @@ inline constexpr std::size_t kLimit = std::size_t{512} * 1024 * 1024;
 
 struct Job {
     std::string_view data;     // a file of any of the formats, or the frames that "frames" makes
-    std::string_view options;  // JSON, see modules/vtf/README.md
+    std::string_view options;  // JSON, see modules/image/README.md
     std::size_t limit = kLimit;  // the most bytes of all decoded frames, also of the output
     const std::atomic<bool> *stop = nullptr;
 };
@@ -25,7 +25,7 @@ struct Result {
 };
 
 // Never throws, also not when the memory is over. The code returns errors instead of throwing them: the WebAssembly build
-// ( modules/vtf ) has no exceptions, there only a lack of memory is fatal.
+// ( modules/image ) has no exceptions, there only a lack of memory is fatal.
 Result convert(const Job &job) noexcept;
 
 }  // namespace lucid::image

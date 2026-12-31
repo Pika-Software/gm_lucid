@@ -1,5 +1,5 @@
-// libFuzzer for the image converter: every server can send such files to its players. Start it with the files of modules/vtf/tests/fixtures.
-// cmake --preset fuzz && cmake --build --preset fuzz && build/fuzz/image_fuzz -max_total_time=60 -max_len=8192 corpus modules/vtf/tests/fixtures
+// libFuzzer for the image converter: every server can send such files to its players. Start it with the files of modules/image/tests/fixtures.
+// cmake --preset fuzz && cmake --build --preset fuzz && build/fuzz/image_fuzz -max_total_time=60 -max_len=8192 corpus modules/image/tests/fixtures
 #include "../src/core/image.hpp"
 
 #include <cstdint>

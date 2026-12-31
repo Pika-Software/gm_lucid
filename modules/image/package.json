@@ -1,5 +1,5 @@
 {
-  "name": "dw-vtf-wasm",
+  "name": "dw-image-wasm",
   "private": true,
   "type": "module",
   "scripts": {

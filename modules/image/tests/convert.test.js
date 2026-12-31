@@ -1,7 +1,7 @@
 // Format-to-format conversions, the way games use the converter.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { load, parseFrames, magickFrames, fixture, pixel, assertNear } from "./texconv.js";
+import { load, parseFrames, magickFrames, fixture, pixel, assertNear } from "./image.js";
 
 const { convert } = await load();
 const QUAD_PNG = await fixture("quad.png");

@@ -1,11 +1,11 @@
-// Test-side client of texconv.wasm through glue/texconv.js, exactly what the dreamwork worklet runs in the page.
+// Test-side client of image.wasm through glue/image.js, exactly what the dreamwork worklet runs in the page.
 import { readFile } from "node:fs/promises";
 
-const WASM = new URL("../dist/texconv.wasm", import.meta.url);
+const WASM = new URL("../dist/image.wasm", import.meta.url);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-const GLUE = new URL("../glue/texconv.js", import.meta.url);
+const GLUE = new URL("../glue/image.js", import.meta.url);
 
 export async function load() {
   const { instance } = await WebAssembly.instantiate(await readFile(WASM), {});

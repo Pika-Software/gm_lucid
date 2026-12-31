@@ -8,6 +8,7 @@
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Core/UnorderedSet.h>
+#include <Jolt/Geometry/ClipPoly.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Physics/Body/BodyLock.h>
@@ -28,6 +29,7 @@
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Constraints/TwoBodyConstraint.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/StateRecorder.h>
 #include <Jolt/RegisterTypes.h>
@@ -58,6 +60,11 @@ constexpr std::size_t kMostContacts = 65536;  // in one step that are told
 constexpr std::int32_t kMostCorners = 1024;   // of one piece, inner ones too
 constexpr float kLying = 0.02f;               // meters: so close to something it lies on it, the solver keeps contacts up to here
 constexpr std::size_t kMostSurfaces = 32;     // of a mesh
+constexpr float kEnter = 0.03f, kLeave = 0.06f;  // meters in front of a portal: a body has its second half from here on, and until there
+constexpr float kEdge = 0.02f;                // meters: contacts so close to the opening belong to both sides, walls so close to it are the one with the hole
+constexpr float kFrame = 2.5f, kFrameDepth = 1;  // meters: how far the wall goes around an opening for what is in it
+constexpr JPH::uint kPortalSteps = 20;        // of the solver for everything that touches a body in a portal: with the usual 10 some stacks fall
+constexpr JPH::uint kSpare = 1024;            // bodies that a world needs for itself
 
 JPH::Vec3 meters(const Vector &v) { return JPH::Vec3(v.x, v.y, v.z) / kMeter; }
 JPH::Vec3 plain(const Vector &v) { return {v.x, v.y, v.z}; }
@@ -90,6 +97,14 @@ public:
     explicit Surface(const Material &material) : values(material) {}
     const Material values;
 };
+
+// The upper half of the user data tells what belongs to the world itself: the number of the body if this is its second half.
+constexpr std::uint32_t kFrameOwner = ~0u;
+std::uint32_t owner_of(const JPH::Body &body) { return static_cast<std::uint32_t>(body.GetUserData() >> 32); }
+Id id_of(const JPH::Body &body) {
+    const std::uint32_t owner = owner_of(body);
+    return owner == 0 || owner == kFrameOwner ? body.GetID().GetIndexAndSequenceNumber() + 1 : owner;
+}
 
 const Material &surface_of(const JPH::Body &body, const JPH::SubShapeID &part) {
     // every shape is made by build(), so there are no other materials
@@ -200,8 +215,10 @@ public:
         const float approach = (a.GetPointVelocity(position) - b.GetPointVelocity(position)).Dot(manifold.mWorldSpaceNormal);
         if (!(approach > hit_speed)) return;
         Contact contact;
-        contact.first = a.GetID().GetIndexAndSequenceNumber() + 1;
-        contact.second = b.GetID().GetIndexAndSequenceNumber() + 1;
+        // the edge of a portal is no body
+        if (owner_of(a) == kFrameOwner || owner_of(b) == kFrameOwner) return;
+        contact.first = id_of(a);
+        contact.second = id_of(b);
         contact.position = units(JPH::Vec3(position));
         contact.normal = plain(-manifold.mWorldSpaceNormal);
         contact.speed = approach * kMeter;
@@ -226,11 +243,10 @@ private:
 class Chosen final : public JPH::BodyFilter {
 public:
     explicit Chosen(const Filter &filter) : filter_(filter) {}
-    bool ShouldCollide(const JPH::BodyID &body) const override {
-        const Id id = body.GetIndexAndSequenceNumber() + 1;
-        return std::find(filter_.ignored.begin(), filter_.ignored.end(), id) == filter_.ignored.end();
+    bool ShouldCollideLocked(const JPH::Body &body) const override {
+        if ((static_cast<std::uint32_t>(body.GetUserData()) & filter_.mask) == 0) return false;
+        return std::find(filter_.ignored.begin(), filter_.ignored.end(), id_of(body)) == filter_.ignored.end();
     }
-    bool ShouldCollideLocked(const JPH::Body &body) const override { return (static_cast<std::uint32_t>(body.GetUserData()) & filter_.mask) != 0; }
 
 private:
     const Filter &filter_;
@@ -241,7 +257,7 @@ class Loose final : public JPH::BodyFilter {
 public:
     Loose(const JPH::Body &base, const std::vector<JPH::BodyID> &known) : base_(base), known_(known) {}
     bool ShouldCollide(const JPH::BodyID &body) const override { return !std::binary_search(known_.begin(), known_.end(), body); }
-    bool ShouldCollideLocked(const JPH::Body &body) const override { return body.IsDynamic() && base_.GetCollisionGroup().CanCollide(body.GetCollisionGroup()); }
+    bool ShouldCollideLocked(const JPH::Body &body) const override { return body.IsDynamic() && owner_of(body) == 0 && base_.GetCollisionGroup().CanCollide(body.GetCollisionGroup()); }
 
 private:
     const JPH::Body &base_;
@@ -273,6 +289,132 @@ struct Drive {
     JPH::Vec3 taken = JPH::Vec3::sZero();  // for one step
 
     bool empty() const { return !gravity && !pushed && !pulled && !carried && !follows; }
+};
+
+// One way through a portal.
+struct Turn {
+    JPH::Quat rotation = JPH::Quat::sIdentity();
+    JPH::Vec3 shift = JPH::Vec3::sZero();
+    JPH::Vec3 operator()(JPH::Vec3Arg position) const { return rotation * position + shift; }
+};
+
+struct Portal {
+    JPH::Vec3 at[2];
+    JPH::Quat rotation[2];
+    Turn turn[2];  // from this side to the other one
+    float width = 0, height = 0;  // half of it
+    JPH::BodyID frames[2];  // the wall around it, only for what is in it
+
+    JPH::Vec3 front(int side) const { return rotation[side].RotateAxisX(); }
+};
+
+// A body seen from an opening: where the middle of its box is and how far that reaches.
+struct Look {
+    Look(const JPH::Body &body, const Portal &portal, int side) {
+        const JPH::AABox box = body.GetShape()->GetLocalBounds();
+        const JPH::Quat turn = portal.rotation[side].Conjugated();
+        const JPH::Quat own = turn * body.GetRotation();
+        middle = turn * (JPH::Vec3(body.GetCenterOfMassPosition()) - portal.at[side]) + own * box.GetCenter();
+        const JPH::Vec3 half = box.GetExtent();
+        reach = own.RotateAxisX().Abs() * half.GetX() + own.RotateAxisY().Abs() * half.GetY() + own.RotateAxisZ().Abs() * half.GetZ();
+    }
+    float front() const { return middle.GetX() + reach.GetX(); }  // how far it sticks out into the room
+
+    JPH::Vec3 middle, reach;
+};
+
+// Both halves of a body in a portal have the same speed and place, as far as that is possible with the portal in between. They have the same mass, so
+// the mean of both is exact and needs nothing from the last step.
+class Tie final : public JPH::TwoBodyConstraint {
+public:
+    Tie(JPH::Body &body, JPH::Body &half, const Turn &turn) : TwoBodyConstraint(body, half, Settings()), turn_(turn), back_(turn.rotation.Conjugated()) {
+        SetNumVelocityStepsOverride(kPortalSteps);
+        SetConstraintPriority(body.GetID().GetIndex());  // the order may not depend on what was there before
+    }
+
+    JPH::EConstraintSubType GetSubType() const override { return JPH::EConstraintSubType::User1; }
+    void NotifyShapeChanged(const JPH::BodyID &, JPH::Vec3Arg) override {}
+    void ResetWarmStart() override {}
+    void SetupVelocityConstraint(float) override {}
+    void WarmStartVelocityConstraint(float) override {}
+    bool SolveVelocityConstraint(float) override {
+        const JPH::Vec3 speed = (turn_.rotation * mBody1->GetLinearVelocity() - mBody2->GetLinearVelocity()) * 0.5f;
+        const JPH::Vec3 spin = (turn_.rotation * mBody1->GetAngularVelocity() - mBody2->GetAngularVelocity()) * 0.5f;
+        mBody2->SetLinearVelocity(mBody2->GetLinearVelocity() + speed);
+        mBody2->SetAngularVelocity(mBody2->GetAngularVelocity() + spin);
+        mBody1->SetLinearVelocity(mBody1->GetLinearVelocity() - back_ * speed);
+        mBody1->SetAngularVelocity(mBody1->GetAngularVelocity() - back_ * spin);
+        return !speed.IsNearZero() || !spin.IsNearZero();
+    }
+    bool SolvePositionConstraint(float, float) override {
+        const JPH::Vec3 way = (turn_(JPH::Vec3(mBody1->GetCenterOfMassPosition())) - JPH::Vec3(mBody2->GetCenterOfMassPosition())) * 0.5f;
+        const JPH::Vec3 turn = (turn_.rotation * mBody1->GetRotation() * mBody2->GetRotation().Conjugated()).EnsureWPositive().GetXYZ();  // half of the angle
+        mBody2->AddPositionStep(way);
+        mBody2->AddRotationStep(turn);
+        mBody1->SubPositionStep(back_ * way);
+        mBody1->SubRotationStep(back_ * turn);
+        return !way.IsNearZero() || !turn.IsNearZero();
+    }
+    JPH::Mat44 GetConstraintToBody1Matrix() const override { return JPH::Mat44::sIdentity(); }
+    JPH::Mat44 GetConstraintToBody2Matrix() const override { return JPH::Mat44::sIdentity(); }
+    JPH::Ref<JPH::ConstraintSettings> GetConstraintSettings() const override { return nullptr; }
+
+private:
+    struct Settings final : JPH::TwoBodyConstraintSettings {
+        JPH::TwoBodyConstraint *Create(JPH::Body &, JPH::Body &) const override { return nullptr; }
+    };
+
+    Turn turn_;
+    JPH::Quat back_;
+};
+
+// The second half of a body that was in a portal once. It is only in the world while the body is in one.
+struct Twin {
+    JPH::BodyID half{};
+    Id portal = 0;  // 0: in none
+    int side = 0;   // where the body is, its half is on the other one
+    bool is_fresh = false;  // what it touched until now does not count any more
+    JPH::Ref<Tie> tie{};
+    // as it is outside of a step
+    float inverse_mass = 0, gravity = 1;
+    JPH::Vec3 inverse_inertia = JPH::Vec3::sZero();
+    JPH::EMotionQuality quality = JPH::EMotionQuality::Discrete;
+};
+
+// What a body has to do with a portal, by its index.
+struct Across {
+    const Portal *portal = nullptr;
+    int side = 0;
+    bool is_frame = false;
+};
+
+// Lets only contacts through that are in front of an opening.
+class Cut final : public JPH::CollideShapeCollector {
+public:
+    // `offset`: how far the base of the contacts is in front, `edge`: how far a contact has to be
+    Cut(JPH::CollideShapeCollector &out, JPH::Vec3Arg normal, float offset, float edge) : JPH::CollideShapeCollector(out), out_(out), normal_(normal), level_(edge - offset) {}
+    void AddHit(const JPH::CollideShapeResult &hit) override {
+        JPH::CollideShapeResult cut = hit;
+        if (hit.mShape2Face.size() >= 3) {
+            cut.mShape2Face.clear();
+            JPH::ClipPolyVsPlane(hit.mShape2Face, normal_ * level_, normal_, cut.mShape2Face);
+            if (cut.mShape2Face.size() < 3) return;
+        } else if (normal_.Dot(hit.mContactPointOn2) < level_) {
+            return;
+        }
+        if (hit.mShape1Face.size() >= 3) {
+            cut.mShape1Face.clear();
+            JPH::ClipPolyVsPlane(hit.mShape1Face, normal_ * level_, normal_, cut.mShape1Face);
+            if (cut.mShape1Face.size() < 3) return;
+        }
+        out_.AddHit(cut);
+        UpdateEarlyOutFraction(out_.GetEarlyOutFraction());
+    }
+
+private:
+    JPH::CollideShapeCollector &out_;
+    JPH::Vec3 normal_;
+    float level_;
 };
 
 // What the solver knows, in memory that is used again.
@@ -331,6 +473,14 @@ struct Saved {
     std::vector<std::uint8_t> data{};
     std::vector<std::pair<Id, Drive>> drives{};
     std::vector<JPH::BodyID> active{};
+    struct Crossed {
+        Id body = 0;
+        JPH::BodyID half{};
+        Id portal = 0;
+        int side = 0;
+        bool is_fresh = false;
+    };
+    std::vector<Crossed> crossed{};  // who was in a portal
     std::vector<Input> inputs{};  // since then, until the next number
     bool is_cut = false;          // that were too many
 
@@ -685,7 +835,8 @@ struct Engine::Shared {
 struct World::Inner {
     Inner(Engine::Shared &engine, const WorldSettings &settings) : shared(engine) {
         const JPH::uint most = std::clamp<JPH::uint>(settings.bodies, 1, 65536);
-        system.Init(most, 0, std::max<JPH::uint>(most * 8, 4096), std::max<JPH::uint>(most * 4, 4096), layers, layers, layers);
+        limit_bodies = most;
+        system.Init(most + std::min(most, kSpare), 0, std::max<JPH::uint>(most * 8, 4096), std::max<JPH::uint>(most * 4, 4096), layers, layers, layers);
         system.SetGravity(meters(settings.gravity));
         system.SetCombineFriction(combine_friction);
         system.SetCombineRestitution(combine_elasticity);
@@ -697,6 +848,7 @@ struct World::Inner {
     }
 
     ~Inner() {
+        while (!twins.empty()) forget_twin(twins.begin()->first);
         JPH::BodyIDVector all;
         system.GetBodies(all);
         if (all.empty()) return;
@@ -708,8 +860,11 @@ struct World::Inner {
 
     JPH::Body *find(Id id) const {
         if (id == 0 || ((id - 1) & JPH::BodyID::cBroadPhaseBit) != 0) return nullptr;
-        return system.GetBodyLockInterfaceNoLock().TryGetBody(JPH::BodyID(id - 1));
+        JPH::Body *body = system.GetBodyLockInterfaceNoLock().TryGetBody(JPH::BodyID(id - 1));
+        return body != nullptr && owner_of(*body) == 0 ? body : nullptr;
     }
+    JPH::Body *find_any(const JPH::BodyID &id) const { return id.IsInvalid() ? nullptr : system.GetBodyLockInterfaceNoLock().TryGetBody(id); }
+    std::size_t own_bodies() const { return halves + portals.size() * 2; }
     JPH::Body *find_dynamic(Id id) const {
         JPH::Body *body = find(id);
         return body != nullptr && body->IsDynamic() ? body : nullptr;
@@ -724,7 +879,7 @@ struct World::Inner {
         JPH::AllHitCollisionCollector<JPH::CollideShapeBodyCollector> found;
         system.GetBroadPhaseQuery().CollideAABox(near, found, JPH::SpecifiedBroadPhaseLayerFilter(JPH::BroadPhaseLayer(1)));
         for (const JPH::BodyID &id : found.mHits) {
-            if (find_dynamic(id.GetIndexAndSequenceNumber() + 1) != nullptr) bodies().ActivateBody(id);
+            if (find_any(id)->IsDynamic()) bodies().ActivateBody(id);
         }
     }
 
@@ -774,7 +929,10 @@ struct World::Inner {
     std::vector<JPH::BodyID> awake() const {
         JPH::BodyIDVector active_now;
         system.GetActiveBodies(JPH::EBodyType::RigidBody, active_now);
-        std::vector<JPH::BodyID> sorted(active_now.begin(), active_now.end());
+        std::vector<JPH::BodyID> sorted;
+        for (const JPH::BodyID &id : active_now) {
+            if (halves == 0 || owner_of(*find_any(id)) == 0) sorted.push_back(id);
+        }
         std::sort(sorted.begin(), sorted.end());
         return sorted;
     }
@@ -789,6 +947,7 @@ struct World::Inner {
         const JPH::BodyID id = body.GetID();
         const JPH::AABox box = body.GetWorldSpaceBounds();
         drives.erase(id.GetIndexAndSequenceNumber() + 1);
+        forget_twin(id.GetIndexAndSequenceNumber() + 1);
         destroy(id);
         if (!quiet) wake_around(box);
     }
@@ -921,6 +1080,252 @@ struct World::Inner {
         body.SetAngularVelocityClamped(body.GetAngularVelocity() + turn * time);
     }
 
+    // --- portals
+
+    void set_across(const JPH::BodyID &id, const Across &value) {
+        if (across.size() <= id.GetIndex()) across.resize(id.GetIndex() + 1);
+        across[id.GetIndex()] = value;
+    }
+    Across across_of(const JPH::Body &body) const { return body.GetID().GetIndex() < across.size() ? across[body.GetID().GetIndex()] : Across{}; }
+
+    // Called by all threads of a step.
+    void collide(const JPH::Body &a, const JPH::Body &b, JPH::Mat44Arg center_a, JPH::Mat44Arg center_b, JPH::CollideShapeSettings &settings, JPH::CollideShapeCollector &out, const JPH::ShapeFilter &filter) const {
+        const Across first = across_of(a), second = across_of(b);
+        if (first.portal == nullptr && second.portal == nullptr) return JPH::PhysicsSystem::sDefaultSimCollideBodyVsBody(a, b, center_a, center_b, settings, out, filter);
+        // else a half that is completely in the wall would be pushed out of it. Two that meet in the same opening are not in a wall
+        const bool are_both = first.portal == second.portal && !first.is_frame && !second.is_frame;
+        for (const auto &[body, place] : {std::pair{&a, &first}, std::pair{&b, &second}}) {
+            if (!are_both && place->portal != nullptr && !place->is_frame && Look(*body, *place->portal, place->side).front() < kEdge) return;
+        }
+        if (first.is_frame || second.is_frame) {
+            // both edges are the same one, so the half with the middle is enough. The other one is deep in the wall if something flat lies on the edge
+            if (first.portal != second.portal || first.side != second.side || owner_of(first.is_frame ? b : a) != 0) return;
+            return JPH::PhysicsSystem::sDefaultSimCollideBodyVsBody(a, b, center_a, center_b, settings, out, filter);
+        }
+        if (id_of(a) == id_of(b)) return;
+        // the wall itself is where the frame is, so everything of the level there does not count
+        const float edge = a.IsStatic() || b.IsStatic() ? kEdge : -kEdge;
+        // contacts are told from the center of the first one
+        const JPH::Vec3 base(a.GetCenterOfMassPosition());
+        std::optional<Cut> cut_first, cut_second;
+        JPH::CollideShapeCollector *last = &out;
+        const auto add = [&](std::optional<Cut> &cut, const Across &place) {
+            if (place.portal == nullptr) return;
+            const JPH::Vec3 normal = place.portal->front(place.side);
+            last = &cut.emplace(*last, normal, normal.Dot(base - place.portal->at[place.side]), edge);
+        };
+        add(cut_first, first);
+        add(cut_second, second);
+        JPH::PhysicsSystem::sDefaultSimCollideBodyVsBody(a, b, center_a, center_b, settings, *last, filter);
+    }
+
+    bool start_twin(JPH::Body &body, Id portal_id, int side) {
+        const Portal &portal = portals.at(portal_id);
+        const Id id = id_of(body);
+        Twin &twin = twins[id];
+        if (twin.half.IsInvalid()) {
+            JPH::BodyCreationSettings settings = body.GetBodyCreationSettings();
+            settings.mUserData = std::uint64_t{id} << 32 | static_cast<std::uint32_t>(body.GetUserData());
+            settings.mMotionQuality = JPH::EMotionQuality::Discrete;
+            const JPH::Body *half = bodies().CreateBody(settings);
+            if (half == nullptr) {
+                twins.erase(id);
+                return false;
+            }
+            twin.half = half->GetID();
+            ++halves;
+            hold(twin.half, nullptr);
+            changes[twin.half.GetIndex()].added = change;
+        }
+        bodies().AddBody(twin.half, JPH::EActivation::DontActivate);
+        twin.portal = portal_id;
+        twin.side = side;
+        twin.is_fresh = true;
+        join(body, twin, portal);
+        place_half(body, twin, portal);
+        return true;
+    }
+
+    void join(JPH::Body &body, Twin &twin, const Portal &portal) {
+        if (twin.tie != nullptr) system.RemoveConstraint(twin.tie);
+        twin.tie = new Tie(body, *find_any(twin.half), portal.turn[twin.side]);
+        system.AddConstraint(twin.tie);
+        set_across(body.GetID(), {&portal, twin.side});
+        set_across(twin.half, {&portal, 1 - twin.side});
+    }
+
+    // Jolt takes every change of a place as a reason to stay awake. The solver changes them anyway, and up to here the broad phase does not have to know.
+    void put(JPH::Body &body, JPH::Vec3Arg position, JPH::QuatArg rotation) {
+        constexpr float kSmall = 1e-3f;
+        if (position.IsClose(JPH::Vec3(body.GetPosition()), kSmall * kSmall) && rotation.IsClose(body.GetRotation(), kSmall * kSmall)) {
+            body.SetPositionAndRotationInternal(position, rotation, false);
+        } else {
+            bodies().SetPositionAndRotation(body.GetID(), position, rotation, JPH::EActivation::DontActivate);
+        }
+    }
+
+    void place_half(const JPH::Body &body, const Twin &twin, const Portal &portal) {
+        const Turn &turn = portal.turn[twin.side];
+        JPH::Body &half = *find_any(twin.half);
+        const JPH::Quat rotation = (turn.rotation * body.GetRotation()).Normalized();
+        put(half, turn(JPH::Vec3(body.GetPosition())), rotation);
+        half.SetLinearVelocityClamped(turn.rotation * body.GetLinearVelocity());
+        half.SetAngularVelocityClamped(turn.rotation * body.GetAngularVelocity());
+    }
+
+    // The body goes to where its half is, and the other way around.
+    void swap(JPH::Body &body, Twin &twin, const Portal &portal) {
+        const Turn &turn = portal.turn[twin.side];
+        crossings.push_back({id_of(body), twin.portal, twin.side});
+        const bool is_awake = body.IsActive();
+        bodies().SetPositionAndRotation(body.GetID(), turn(JPH::Vec3(body.GetPosition())), (turn.rotation * body.GetRotation()).Normalized(), JPH::EActivation::DontActivate);
+        if (is_awake) {
+            body.SetLinearVelocityClamped(turn.rotation * body.GetLinearVelocity());
+            body.SetAngularVelocityClamped(turn.rotation * body.GetAngularVelocity());
+        }
+        twin.side = 1 - twin.side;
+        join(body, twin, portal);
+        place_half(body, twin, portal);
+        twin.is_fresh = true;
+    }
+
+    void stop_twin(Twin &twin, bool is_restored = false) {
+        if (twin.portal == 0) return;
+        system.RemoveConstraint(twin.tie);
+        twin.tie = nullptr;
+        twin.portal = 0;
+        if (across.size() > twin.half.GetIndex()) {
+            const Id id = owner_of(*find_any(twin.half));
+            set_across(JPH::BodyID(id - 1), {});
+            set_across(twin.half, {});
+            if (!is_restored && find_any(JPH::BodyID(id - 1)) != nullptr) bodies().InvalidateContactCache(JPH::BodyID(id - 1));
+        }
+        bodies().RemoveBody(twin.half);
+    }
+
+    void forget_twin(Id id) {
+        const auto found = twins.find(id);
+        if (found == twins.end()) return;
+        stop_twin(found->second);
+        bodies().DestroyBody(found->second.half);
+        --halves;
+        twins.erase(found);
+    }
+
+    bool can_cross(Id id, const JPH::Body *body) const {
+        if (body == nullptr || !body->IsDynamic()) return false;
+        const auto drive = drives.find(id);
+        return drive == drives.end() || !drive->second.follows;
+    }
+
+    // Is it in the opening, or will it be there in this step?
+    static bool enters(const JPH::Body &body, const Portal &portal, int side, float time) {
+        const Look look(body, portal, side);
+        const JPH::Vec3 speed = portal.rotation[side].Conjugated() * body.GetLinearVelocity();
+        const float x = look.middle.GetX(), ahead = std::max(-speed.GetX() * time, 0.0f);
+        if (!(x > -look.reach.GetX()) || !(x <= look.reach.GetX() + kEnter + ahead)) return false;
+        // where its middle gets to the plane
+        const float part = ahead > 0 ? std::clamp(x / ahead, 0.0f, 1.0f) * time : 0.0f;
+        return std::abs(look.middle.GetY() + speed.GetY() * part) <= portal.width && std::abs(look.middle.GetZ() + speed.GetZ() * part) <= portal.height;
+    }
+
+    // Before the solver: who is in a portal, both halves with the same place and speed and half of the mass.
+    void enter_portals(float time) {
+        for (auto &[id, twin] : twins) {
+            if (twin.portal == 0) continue;
+            JPH::Body *body = find(id);
+            const Portal &portal = portals.at(twin.portal);
+            if (!can_cross(id, body)) {
+                stop_twin(twin);
+                continue;
+            }
+            const Look look(*body, portal, twin.side);
+            const float ahead = std::max(-(portal.rotation[twin.side].Conjugated() * body->GetLinearVelocity()).GetX() * time, 0.0f);
+            const bool is_out = std::abs(look.middle.GetX()) > look.reach.GetX() + kLeave + ahead || std::abs(look.middle.GetY()) > portal.width + look.reach.GetY() || std::abs(look.middle.GetZ()) > portal.height + look.reach.GetZ();
+            if (is_out) stop_twin(twin);
+        }
+        if (!portals.empty()) {
+            for (const JPH::BodyID &body_id : awake()) {
+                const Id id = body_id.GetIndexAndSequenceNumber() + 1;
+                JPH::Body *body = find(id);
+                if (!can_cross(id, body)) continue;
+                if (const auto known = twins.find(id); known != twins.end() && known->second.portal != 0) continue;
+                for (const auto &[portal_id, portal] : portals) {
+                    const int side = enters(*body, portal, 0, time) ? 0 : enters(*body, portal, 1, time) ? 1 : -1;
+                    if (side < 0) continue;
+                    if (start_twin(*body, portal_id, side)) bodies().ActivateBody(twins.at(id).half);
+                    break;
+                }
+            }
+        }
+        for (auto &[id, twin] : twins) {
+            if (twin.portal == 0) continue;
+            JPH::Body &body = *find(id), &half = *find_any(twin.half);
+            const Portal &portal = portals.at(twin.portal);
+            if (twin.is_fresh) {
+                bodies().InvalidateContactCache(body.GetID());
+                bodies().InvalidateContactCache(twin.half);
+                twin.is_fresh = false;
+            }
+            if (body.IsActive() != half.IsActive()) bodies().ActivateBody(body.IsActive() ? twin.half : body.GetID());
+            if (body.IsActive()) place_half(body, twin, portal);
+            JPH::MotionProperties &motion = *body.GetMotionProperties(), &half_motion = *half.GetMotionProperties();
+            if (half.GetShape() != body.GetShape()) bodies().SetShape(twin.half, body.GetShape(), false, JPH::EActivation::DontActivate);
+            if (half.GetObjectLayer() != body.GetObjectLayer()) bodies().SetObjectLayer(twin.half, body.GetObjectLayer());
+            half.SetUserData(std::uint64_t{id} << 32 | static_cast<std::uint32_t>(body.GetUserData()));
+            half.SetCollisionGroup(body.GetCollisionGroup());
+            half.SetFriction(body.GetFriction());
+            half.SetRestitution(body.GetRestitution());
+            half_motion.SetLinearDamping(motion.GetLinearDamping());
+            half_motion.SetAngularDamping(motion.GetAngularDamping());
+            half_motion.SetMaxLinearVelocity(motion.GetMaxLinearVelocity());
+            half_motion.SetMaxAngularVelocity(motion.GetMaxAngularVelocity());
+
+            twin.inverse_mass = motion.GetInverseMass();
+            twin.inverse_inertia = motion.GetInverseInertiaDiagonal();
+            twin.gravity = motion.GetGravityFactor();
+            twin.quality = motion.GetMotionQuality();
+            const JPH::Quat inertia_rotation = motion.GetInertiaRotation();
+            for (JPH::MotionProperties *one : {&motion, &half_motion}) {
+                one->SetInverseMass(twin.inverse_mass * 2);
+                one->SetInverseInertia(twin.inverse_inertia * 2, inertia_rotation);
+            }
+            // every part falls to where down is on its side
+            const Look look(body, portal, twin.side);
+            const float share = std::clamp(0.5f + look.middle.GetX() / (2 * std::max(look.reach.GetX(), 1e-4f)), 0.0f, 1.0f);
+            motion.SetGravityFactor(twin.gravity * 2 * share);
+            half_motion.SetGravityFactor(twin.gravity * 2 * (1 - share));
+            // the way of a fast one would end at the wall
+            if (twin.quality != JPH::EMotionQuality::Discrete) bodies().SetMotionQuality(body.GetID(), JPH::EMotionQuality::Discrete);
+        }
+    }
+
+    // After the solver: one body again, on the side where its middle is.
+    void leave_portals() {
+        for (auto &[id, twin] : twins) {
+            if (twin.portal == 0) continue;
+            JPH::Body &body = *find(id), &half = *find_any(twin.half);
+            const Portal &portal = portals.at(twin.portal);
+            JPH::MotionProperties &motion = *body.GetMotionProperties();
+            motion.SetInverseMass(twin.inverse_mass);
+            motion.SetInverseInertia(twin.inverse_inertia, motion.GetInertiaRotation());
+            motion.SetGravityFactor(twin.gravity);
+            if (twin.quality != JPH::EMotionQuality::Discrete) bodies().SetMotionQuality(body.GetID(), twin.quality);
+            if (!body.IsActive()) continue;
+            // contacts are solved last, so both can differ a bit
+            const Turn &back = portal.turn[1 - twin.side];
+            const JPH::Vec3 position = (JPH::Vec3(body.GetPosition()) + back(JPH::Vec3(half.GetPosition()))) * 0.5f;
+            JPH::Quat other = back.rotation * half.GetRotation();
+            if (other.Dot(body.GetRotation()) < 0) other = -other;
+            const JPH::Quat rotation = (body.GetRotation() + other).Normalized();
+            if (!position.IsNaN() && !rotation.IsNaN()) put(body, position, rotation);
+            body.SetLinearVelocityClamped((body.GetLinearVelocity() + back.rotation * half.GetLinearVelocity()) * 0.5f);
+            body.SetAngularVelocityClamped((body.GetAngularVelocity() + back.rotation * half.GetAngularVelocity()) * 0.5f);
+            // a bit later than in the middle: something at rest there does not change sides again and again
+            if (Look(body, portal, twin.side).middle.GetX() < -1 / kMeter) swap(body, twin, portal);
+        }
+    }
+
     JPH::Vec3 local_box(const Vector &mins, const Vector &maxs, JPH::Vec3 &center) const {
         const JPH::Vec3 low = meters(mins), high = meters(maxs);
         center = (low + high) * 0.5f;
@@ -932,7 +1337,7 @@ struct World::Inner {
 
     void describe(Hit &hit, const JPH::BodyID &id, const JPH::SubShapeID &part) const {
         const JPH::Body *body = system.GetBodyLockInterfaceNoLock().TryGetBody(id);
-        hit.body = id.GetIndexAndSequenceNumber() + 1;
+        hit.body = id_of(*body);
         hit.material = surface_of(*body, part).id;
         const JPH::Shape *shape = body->GetShape();
         hit.part = static_cast<std::int32_t>(shape->GetSubType() == JPH::EShapeSubType::Mesh ? static_cast<const JPH::MeshShape *>(shape)->GetTriangleUserData(part)
@@ -958,6 +1363,13 @@ struct World::Inner {
     std::vector<Saved> spare;           // their memory is used again
     std::size_t most_saved = 1;
     bool is_repeating = false;          // correct() does everything again
+    JPH::uint limit_bodies = 0;
+    std::map<Id, Portal> portals;       // their address stays the same
+    std::map<Id, Twin> twins;           // of the bodies that were in one, sorted
+    std::vector<Across> across;         // by the index of the body
+    std::vector<Crossing> crossings;    // in the last step
+    std::size_t halves = 0;
+    Id last_portal = 0;
     std::vector<ShapePtr> shapes;  // by the index of the body: who counts them has to know that they are still in use
 };
 
@@ -971,7 +1383,7 @@ std::unique_ptr<World> Engine::open(const WorldSettings &settings) {
 World::World(std::unique_ptr<Inner> inner) : inner_(std::move(inner)) {}
 World::~World() = default;
 
-std::size_t World::bodies() const { return inner_->system.GetNumBodies(); }
+std::size_t World::bodies() const { return inner_->system.GetNumBodies() - inner_->own_bodies(); }
 
 void World::tune(Tuning tuning, double number) {
     if (!std::isfinite(number)) return;
@@ -992,12 +1404,14 @@ void World::tune(Tuning tuning, double number) {
         inner_->system.SetGravity(gravity);
         JPH::BodyIDVector all;
         inner_->system.GetBodies(all);
+        all.erase(std::remove_if(all.begin(), all.end(), [&](const JPH::BodyID &id) { return !inner_->find_any(id)->IsInBroadPhase(); }), all.end());
         inner_->bodies().ActivateBodies(all.data(), static_cast<int>(all.size()));
     }
 }
 
 Id World::add(const BodySettings &settings) {
     if (settings.shape == nullptr || (settings.kind == Kind::Dynamic && !settings.shape->solid())) return 0;
+    if (bodies() >= inner_->limit_bodies) return 0;
     const bool moves = settings.kind != Kind::Static;
     const auto layer = inner_->layers.find({moves, settings.layers, settings.mask});
     if (!layer) return 0;
@@ -1326,6 +1740,7 @@ void World::wake(const Vector &mins, const Vector &maxs) {
 Step World::step(float seconds, int parts) {
     Inner &inner = *inner_;
     inner.listener.contacts.clear();
+    inner.crossings.clear();
     Step result;
     if (!(seconds >= kShortest)) return result;
     seconds = std::min(seconds, 1.0f);
@@ -1343,8 +1758,11 @@ Step World::step(float seconds, int parts) {
     }
     for (int part = 0; part < parts; ++part) {
         inner.drive(time);
+        const bool has_portals = !inner.portals.empty();
+        if (has_portals) inner.enter_portals(time);
         const auto error = inner.system.Update(time, 1, &inner.shared.scratch, &inner.shared.jobs(inner.system.GetNumActiveBodies(JPH::EBodyType::RigidBody)));
         inner.shared.scratch.settle();
+        if (has_portals) inner.leave_portals();
         if (error != JPH::EPhysicsUpdateError::None) result.overflow = true;
         for (auto &[id, drive] : inner.drives) {
             const JPH::Body *body = drive.follows ? inner.find_dynamic(id) : nullptr;
@@ -1380,6 +1798,7 @@ Step World::step(float seconds, int parts) {
         JPH::Body *body = inner.find(state.body);
         // the box of such a body can not be trusted
         inner.drives.erase(state.body);
+        inner.forget_twin(state.body);
         inner.destroy(body->GetID());
     }
     inner.merge(inner.changed, inner.active);
@@ -1399,6 +1818,93 @@ void World::moved(std::vector<State> &out) {
 }
 
 const std::vector<Contact> &World::contacts() const { return inner_->listener.contacts; }
+
+Id World::open_portal(const PortalSettings &settings) {
+    Inner &inner = *inner_;
+    const float width = settings.width / (2 * kMeter), height = settings.height / (2 * kMeter);
+    // `not` also catches NaN
+    if (!(width >= 0.01f && width <= 1000 && height >= 0.01f && height <= 1000)) return 0;
+    Portal portal;
+    portal.width = width;
+    portal.height = height;
+    for (int side = 0; side < 2; ++side) {
+        if (!is_usable(settings.position[side]) || !is_usable(settings.rotation[side])) return 0;
+        portal.at[side] = meters(settings.position[side]);
+        portal.rotation[side] = quat(settings.rotation[side]);
+    }
+    const JPH::Quat half_turn(0, 0, 1, 0);
+    for (int side = 0; side < 2; ++side) {
+        Turn &turn = portal.turn[side];
+        turn.rotation = (portal.rotation[1 - side] * half_turn * portal.rotation[side].Conjugated()).Normalized();
+        turn.shift = portal.at[1 - side] - turn.rotation * portal.at[side];
+    }
+
+    // four boxes behind the plane
+    static const JPH::RefConst<Surface> surface = new Surface(Material{});
+    JPH::StaticCompoundShapeSettings frame;
+    const auto add = [&](float y, float z, float half_y, float half_z) {
+        frame.AddShape(JPH::Vec3(-kFrameDepth / 2, y, z), JPH::Quat::sIdentity(), new JPH::BoxShape(JPH::Vec3(kFrameDepth / 2, half_y, half_z), 0.0f, surface));
+    };
+    const float side = kFrame / 2;
+    add(width + side, 0, side, height + kFrame);
+    add(-width - side, 0, side, height + kFrame);
+    add(0, height + side, width, side);
+    add(0, -height - side, width, side);
+    const auto shape = frame.Create();
+    const auto layer = inner.layers.find({false, ~0u, ~0u});
+    if (shape.HasError() || !layer) return 0;
+    for (int i = 0; i < 2; ++i) {
+        JPH::BodyCreationSettings body(shape.Get(), portal.at[i], portal.rotation[i], JPH::EMotionType::Static, *layer);
+        body.mUserData = std::uint64_t{kFrameOwner} << 32;
+        portal.frames[i] = inner.bodies().CreateAndAddBody(body, JPH::EActivation::DontActivate);
+        if (!portal.frames[i].IsInvalid()) {
+            inner.hold(portal.frames[i], nullptr);
+            continue;
+        }
+        if (i == 1) inner.destroy(portal.frames[0]);
+        return 0;
+    }
+
+    if (inner.portals.empty()) {
+        inner.system.SetSimCollideBodyVsBody([&inner](const JPH::Body &a, const JPH::Body &b, JPH::Mat44Arg center_a, JPH::Mat44Arg center_b, JPH::CollideShapeSettings &rules, JPH::CollideShapeCollector &out, const JPH::ShapeFilter &filter) {
+            inner.collide(a, b, center_a, center_b, rules, out, filter);
+        });
+    }
+    const Id id = ++inner.last_portal;
+    const Portal &kept = inner.portals.emplace(id, portal).first->second;
+    for (int i = 0; i < 2; ++i) {
+        inner.set_across(kept.frames[i], {&kept, i, true});
+        // what lies against the wall there does not rest any more
+        inner.wake_around(JPH::AABox::sFromTwoPoints(JPH::Vec3(-kLeave, -width, -height), JPH::Vec3(kLeave, width, height)).Transformed(JPH::Mat44::sRotationTranslation(kept.rotation[i], kept.at[i])));
+    }
+    return id;
+}
+
+bool World::close_portal(Id id) {
+    Inner &inner = *inner_;
+    const auto found = inner.portals.find(id);
+    if (found == inner.portals.end()) return false;
+    const Portal &portal = found->second;
+    for (auto &[body_id, twin] : inner.twins) {
+        if (twin.portal != id) continue;
+        JPH::Body &body = *inner.find(body_id);
+        const JPH::AABox here = body.GetWorldSpaceBounds(), there = inner.find_any(twin.half)->GetWorldSpaceBounds();
+        if (Look(body, portal, twin.side).middle.GetX() < 0) inner.swap(body, twin, portal);
+        inner.stop_twin(twin);
+        if (body.IsDynamic()) inner.bodies().ActivateBody(body.GetID());
+        inner.wake_around(here);
+        inner.wake_around(there);
+    }
+    for (const JPH::BodyID &frame : portal.frames) {
+        inner.set_across(frame, {});
+        inner.destroy(frame);
+    }
+    inner.portals.erase(found);
+    if (inner.portals.empty()) inner.system.SetSimCollideBodyVsBody(&JPH::PhysicsSystem::sDefaultSimCollideBodyVsBody);
+    return true;
+}
+
+const std::vector<Crossing> &World::crossings() const { return inner_->crossings; }
 
 void World::save(std::int64_t number, std::size_t most) {
     Inner &inner = *inner_;
@@ -1421,7 +1927,7 @@ void World::save(std::int64_t number, std::size_t most) {
     inner.system.GetBodies(all);
     for (const JPH::BodyID &id : all) {
         const JPH::Body *body = inner.system.GetBodyLockInterfaceNoLock().TryGetBody(id);
-        if (body->IsStatic()) continue;
+        if (body->IsStatic() || !body->IsInBroadPhase()) continue;
         saved.bodies.push_back({id, static_cast<std::uint32_t>(saved.data.size()), body->GetShape()->GetCenterOfMass(), JPH::Vec3(body->GetPosition()), body->GetLinearVelocity(), body->GetAngularVelocity(), body->GetRotation()});
         inner.system.SaveBodyState(*body, recorder);
     }
@@ -1429,6 +1935,10 @@ void World::save(std::int64_t number, std::size_t most) {
     inner.system.SaveState(recorder, JPH::EStateRecorderState::Global | JPH::EStateRecorderState::Contacts);
     saved.drives.assign(inner.drives.begin(), inner.drives.end());
     saved.active = inner.active;
+    saved.crossed.clear();
+    for (const auto &[id, twin] : inner.twins) {
+        if (twin.portal != 0) saved.crossed.push_back({id, twin.half, twin.portal, twin.side, twin.is_fresh});
+    }
     inner.saved.push_back(std::move(saved));
 }
 
@@ -1449,12 +1959,26 @@ bool World::restore(std::int64_t number) {
     inner.merge(inner.changed, inner.active);
     inner.merge(inner.changed, inner.awake());
 
+    // who has two halves, before their places come back
+    for (auto &[id, twin] : inner.twins) inner.stop_twin(twin, true);
+    for (const Saved::Crossed &entry : saved.crossed) {
+        JPH::Body *body = inner.find(entry.body);
+        const auto twin = inner.twins.find(entry.body);
+        if (inner.can_cross(entry.body, body) && twin != inner.twins.end() && twin->second.half == entry.half && inner.portals.contains(entry.portal) && inner.start_twin(*body, entry.portal, entry.side)) twin->second.is_fresh = entry.is_fresh;
+    }
+    inner.crossings.clear();
+
     // one that sleeps now and slept there, no list of awake ones has it
     std::vector<JPH::BodyID> elsewhere;
     for (const Saved::Entry &entry : saved.bodies) {
         if (!same_body(entry.body)) continue;
         JPH::Body *body = inner.system.GetBodyLockInterfaceNoLock().TryGetBody(entry.body);
-        if (body->IsStatic()) continue;  // frozen since then
+        if (body->IsStatic() || !body->IsInBroadPhase()) continue;  // frozen since then, or in no portal any more
+        if (owner_of(*body) != 0) {
+            Recorder recorder(saved.data, entry.at);
+            inner.system.RestoreBodyState(*body, recorder);
+            continue;
+        }
         if (body->GetPosition() != entry.position || body->GetRotation() != entry.rotation) elsewhere.push_back(entry.body);
         Recorder recorder(saved.data, entry.at);
         inner.system.RestoreBodyState(*body, recorder);
@@ -1573,7 +2097,7 @@ Correction World::correct(std::int64_t number, const std::vector<State> &states,
     Recorder recorder(data);
     for (const JPH::BodyID &id : all) {
         const JPH::Body *body = inner.system.GetBodyLockInterfaceNoLock().TryGetBody(id);
-        if (body->IsStatic() || inner.changes[id.GetIndex()].added <= change) continue;
+        if (body->IsStatic() || owner_of(*body) != 0 || inner.changes[id.GetIndex()].added <= change) continue;
         later.emplace_back(id, data.size());
         inner.system.SaveBodyState(*body, recorder);
     }
@@ -1720,7 +2244,7 @@ std::vector<Id> World::Inner::touching(const JPH::Shape &shape, JPH::RMat44Arg p
     JPH::ClosestHitPerBodyCollisionCollector<JPH::CollideShapeCollector> found;
     system.GetNarrowPhaseQueryNoLock().CollideShape(&shape, JPH::Vec3::sReplicate(1 - shrink_of(shape)), place.PreTranslated(shape.GetCenterOfMass()), settings, place.GetTranslation(), found, {}, {}, Chosen(filter));
     std::vector<Id> out;
-    for (const auto &hit : found.mHits) out.push_back(hit.mBodyID2.GetIndexAndSequenceNumber() + 1);
+    for (const auto &hit : found.mHits) out.push_back(id_of(*find_any(hit.mBodyID2)));
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;

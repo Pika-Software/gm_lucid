@@ -156,6 +156,21 @@ struct Filter {
     std::vector<Id> ignored{};
 };
 
+// Two openings in walls that lead to each other. The x axis of each one leads into its room, y goes along the width and z along the height:
+// who enters one leaves the front of the other one.
+struct PortalSettings {
+    Vector position[2]{};  // the middle of the openings
+    Rotation rotation[2]{};
+    float width = 0, height = 0;
+};
+
+// A body that went through in the last step(). Its place and speeds are the ones on the other side.
+struct Crossing {
+    Id body = 0;
+    Id portal = 0;
+    int side = 0;  // where it entered, 0 or 1
+};
+
 struct Hit {
     float fraction = 1;
     Id body = 0;
@@ -216,6 +231,15 @@ public:
     void moved(std::vector<State> &out);
     // Of the last step.
     const std::vector<Contact> &contacts() const;
+
+    // Dynamic bodies go through as if both rooms were one, on both sides at the same time if they are large: also in stacks and with things that
+    // lie on them. The wall behind an opening does not have to have a hole. Not for the ones of walkers: they and all other things only see the
+    // wall. 0 if the size is not usable or the world is full.
+    // restore() and correct() do not bring back portals that were closed since then.
+    Id open_portal(const PortalSettings &settings);
+    // What is halfway goes to the side of its middle and is pushed out of the wall.
+    bool close_portal(Id portal);
+    const std::vector<Crossing> &crossings() const;
 
     // Keeps how everything moves right now under this number, to repeat the steps since then with better knowledge. Later numbers are
     // forgotten, and the oldest ones above `most`.

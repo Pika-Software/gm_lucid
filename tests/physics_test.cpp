@@ -1127,6 +1127,336 @@ void same() {
     if (wanted != kHash) std::printf("  hash %016llx\n", static_cast<unsigned long long>(wanted));
 }
 
+// --- portals
+
+// Two rooms, far from each other. The floor of the upper one has a portal that leads out of the ceiling of the lower one, `height` above its floor.
+struct Rooms {
+    explicit Rooms(float height, float yaw = 0.7f, float size = 64, int threads = 0) : place({}, threads) {
+        place.floor();
+        const ShapePtr slab = box({-600, -600, 0}, {600, 600, 20});
+        place.world->add(body(slab, {0, 0, height}, Kind::Static));  // the ceiling, without a hole
+        place.world->add(body(slab, {5000, 300, 980}, Kind::Static));
+        settings.position[0] = {0, 0, height};
+        settings.rotation[0] = {0, kHalf, 0, kHalf};  // x looks down
+        settings.position[1] = {5000, 300, 1000};
+        // x looks up, then a turn around the vertical axis
+        const float s = std::sin(yaw / 2), c = std::cos(yaw / 2);
+        settings.rotation[1] = {s * kHalf, -c * kHalf, s * kHalf, c * kHalf};
+        settings.width = settings.height = size;
+        // like the settings say it: where y of the first one goes
+        portal = place.world->open_portal(settings);
+        CHECK(portal != 0);
+    }
+    // of the lower room -> of the room where it is
+    Vector upper(Vector at) const {
+        const Vector y = turned(settings.rotation[0], {0, 1, 0}), z = turned(settings.rotation[0], {0, 0, 1});
+        const Vector to_x = turned(settings.rotation[1], {1, 0, 0}), to_y = turned(settings.rotation[1], {0, 1, 0}), to_z = turned(settings.rotation[1], {0, 0, 1});
+        const Vector from{at.x - settings.position[0].x, at.y - settings.position[0].y, at.z - settings.position[0].z};
+        const Vector x = turned(settings.rotation[0], {1, 0, 0});
+        const float a = -(from.x * x.x + from.y * x.y + from.z * x.z), b = -(from.x * y.x + from.y * y.y + from.z * y.z), c = from.x * z.x + from.y * z.y + from.z * z.z;
+        return {settings.position[1].x + a * to_x.x + b * to_y.x + c * to_z.x, settings.position[1].y + a * to_x.y + b * to_y.y + c * to_z.y, settings.position[1].z + a * to_x.z + b * to_y.z + c * to_z.z};
+    }
+    static Vector turned(Rotation q, Vector v) {
+        const Vector t{2 * (q.y * v.z - q.z * v.y), 2 * (q.z * v.x - q.x * v.z), 2 * (q.x * v.y - q.y * v.x)};
+        return {v.x + q.w * t.x + q.y * t.z - q.z * t.y, v.y + q.w * t.y + q.z * t.x - q.x * t.z, v.z + q.w * t.z + q.x * t.y - q.y * t.x};
+    }
+
+    static constexpr float kHalf = 0.70710678f;
+    Place place;
+    PortalSettings settings;
+    Id portal = 0;
+};
+
+double apart(Vector a, Vector b) { return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z); }
+
+// A stack that stands in one room and ends in the other one stays where it is and rests.
+void portal_stack() {
+    for (const int count : {3, 6}) {
+        for (const float height : {20.0f, 50.0f, 60.0f, 80.0f, 100.0f}) {
+            for (const float yaw : {0.0f, 0.7f, 3.0f}) {
+                Rooms rooms(height, yaw);
+                const ShapePtr crate = cube(20);
+                std::vector<Id> ids;
+                std::vector<Vector> at;
+                for (int i = 0; i < count; ++i) {
+                    const Vector below{0, 0, 20 + static_cast<float>(i * 40)};
+                    at.push_back(below.z > height ? rooms.upper(below) : below);
+                    BodySettings settings = body(crate, at.back());
+                    if (below.z > height) settings.rotation = {0, 0, std::sin(yaw / 2), std::cos(yaw / 2)};
+                    ids.push_back(rooms.place.world->add(settings));
+                }
+                rooms.place.run(5);
+                CHECK(rooms.place.awake == 0 && rooms.place.world->bodies() == static_cast<std::size_t>(count) + 3);
+                for (int i = 0; i < count; ++i) {
+                    // resting on the plane a middle can be on both sides
+                    const Vector now = rooms.place.at(ids[static_cast<std::size_t>(i)]).position;
+                    CHECK(apart(now, at[static_cast<std::size_t>(i)]) < 1.5 || (height == 20.0f && i == 0));
+                }
+            }
+        }
+    }
+}
+
+// It falls into the floor and out of a wall, one side has only a thin mesh. Nothing of its speed is lost.
+void portal_fall() {
+    for (const bool is_mesh : {false, true}) {
+        Place place;
+        World &world = *place.world;
+        if (is_mesh) {
+            const ShapePtr sheet = shape(ground(2000));
+            world.add(body(sheet, {}, Kind::Static));
+        } else {
+            place.floor();
+        }
+        BodySettings wall = body(box({-20, -500, -500}, {0, 500, 500}), {3000, 0, 3000}, Kind::Static);
+        world.add(wall);
+        PortalSettings settings;
+        settings.rotation[0] = {0, -Rooms::kHalf, 0, Rooms::kHalf};
+        settings.position[1] = {3000, 0, 3000};
+        settings.width = settings.height = 64;
+        const Id portal = world.open_portal(settings);
+        for (const float size : {8.0f, 20.0f}) {
+            BodySettings settings_of = body(cube(size), {0, 0, 200});
+            settings_of.damping = settings_of.turn_damping = 0;
+            const Id crate = world.add(settings_of);
+            int crossed = 0;
+            float before = 0;
+            for (int tick = 0; tick < 100 && crossed == 0; ++tick) {
+                before = place.at(crate).velocity.z;
+                world.step(kTick, 1);
+                for (const Crossing &crossing : world.crossings()) {
+                    CHECK(crossing.body == crate && crossing.portal == portal && crossing.side == 0);
+                    ++crossed;
+                }
+            }
+            CHECK(crossed == 1);
+            for (int tick = 0; tick < 5; ++tick) world.step(kTick, 1);
+            const State out = place.at(crate);
+            CHECK(out.position.x > 3000 && std::abs(out.position.z - 3000) < 20);
+            CHECK_NEAR(out.velocity.x, -before, 40);
+            CHECK(std::abs(out.spin.x) + std::abs(out.spin.y) + std::abs(out.spin.z) < 1.5);
+            world.remove(crate);
+        }
+    }
+}
+
+// What does not fit lies on the edge, what comes beside the opening on the wall.
+void portal_edge() {
+    Place place;
+    World &world = *place.world;
+    place.floor();
+    PortalSettings settings;
+    settings.rotation[0] = {0, -Rooms::kHalf, 0, Rooms::kHalf};
+    settings.position[1] = {3000, 0, 3000};
+    settings.width = settings.height = 64;
+    CHECK(world.open_portal(settings) != 0);
+    const Id wide = world.add(body(box({-60, -60, -10}, {60, 60, 10}), {0, 0, 60}));
+    const Id beside = world.add(body(cube(20), {200, 0, 60}));
+    const Id half = world.add(body(cube(20), {25, 300, 60}));
+    place.run(3);
+    CHECK_NEAR(place.at(wide).position.z, 10, 0.5);
+    CHECK_NEAR(place.at(beside).position.z, 20, 0.5);
+    CHECK_NEAR(place.at(half).position.z, 20, 0.5);
+    CHECK(place.awake == 0);
+    world.remove(wide);
+    // its middle is over the edge: it does not fall in
+    const Id edge = world.add(body(cube(20), {40, 0, 60}));
+    place.run(3);
+    CHECK_NEAR(place.at(edge).position.z, 20, 0.5);
+    CHECK(place.awake == 0);
+}
+
+// Something heavy on one side holds what is on the other one, and a push goes through.
+void portal_push() {
+    Rooms rooms(60);
+    World &world = *rooms.place.world;
+    const Id low = world.add(body(cube(20), {0, 0, 20}));
+    const Id middle = world.add(body(cube(20), {0, 0, 60}));
+    rooms.place.run(2);
+    CHECK(rooms.place.awake == 0);
+    // up through the ceiling: speed and mass are the ones of a whole body
+    CHECK_NEAR(world.mass(middle), world.mass(low), 0.01);
+    const float mass = world.mass(middle);
+    world.push(middle, {0, 0, mass * 300}, std::nullopt);
+    CHECK_NEAR(rooms.place.at(middle).velocity.z, 300, 1);
+    for (int i = 0; i < 12; ++i) world.step(kTick, 1);
+    const State up = rooms.place.at(middle);
+    CHECK(up.position.x > 4900 && up.position.z > 1020 && up.velocity.z > 150);
+    rooms.place.run(3);
+    // back on the first one
+    CHECK_NEAR(rooms.place.at(low).position.z, 20, 0.5);
+    CHECK(rooms.place.awake == 0);
+    CHECK_NEAR(world.mass(middle), mass, 0.01);
+}
+
+void portal_close() {
+    for (const float at : {52.0f, 68.0f}) {  // more in the lower room, more in the upper one
+        Rooms rooms(60);
+        World &world = *rooms.place.world;
+        const Id low = world.add(body(cube(at / 2 - 10), {0, 0, at / 2 - 10}));
+        const Id middle = world.add(body(cube(20), {0, 0, at}));
+        rooms.place.run(1);
+        CHECK(world.close_portal(rooms.portal) && !world.close_portal(rooms.portal));
+        CHECK(world.bodies() == 5);
+        rooms.place.run(3);
+        const State now = rooms.place.at(middle);
+        if (at > 60) CHECK(now.position.x > 4900 && std::abs(now.position.z - 1020) < 1);
+        else CHECK(now.position.x < 100 && now.position.z < 60 && now.position.z > 10);
+        CHECK(rooms.place.awake == 0 && rooms.place.at(low).position.z > 0);
+        // the wall is one again
+        const Id last = world.add(body(cube(10), {5000, 300, 1200}));
+        world.remove(middle);
+        rooms.place.run(3);
+        CHECK_NEAR(rooms.place.at(last).position.z, 1010, 0.5);
+    }
+}
+
+// So fast that it is behind the wall in one step.
+void portal_fast() {
+    WorldSettings empty;
+    empty.gravity = {};
+    Place place(empty);
+    World &world = *place.world;
+    world.add(body(box({500, -500, -500}, {520, 500, 500}), {}, Kind::Static));
+    world.add(body(box({-20, -500, -500}, {0, 500, 500}), {3000, 0, 0}, Kind::Static));
+    world.add(body(box({500, -500, -500}, {520, 500, 500}), {3000, 0, 0}, Kind::Static));
+    PortalSettings settings;
+    settings.position[0] = {500, 0, 0};
+    settings.rotation[0] = {0, 0, 1, 0};
+    settings.position[1] = {3000, 0, 0};
+    settings.width = settings.height = 64;
+    CHECK(world.open_portal(settings) != 0);
+    for (const float start : {0.0f, 13.0f, 31.0f, 47.0f}) {
+        BodySettings ball_of = body(ball(4), {start, 0, 0});
+        ball_of.velocity = {4000, 0, 0};
+        ball_of.damping = 0;
+        const Id id = world.add(ball_of);
+        ball_of.position.y = 100;
+        const Id other = world.add(ball_of);
+        bool was_there = false;
+        for (int i = 0; i < 40; ++i) {
+            world.step(kTick, 1);
+            const State now = place.at(id);
+            was_there = was_there || now.position.x > 3000;
+            CHECK(now.position.x < 500 || (now.position.x > 2990 && now.position.x < 3500));
+            CHECK(place.at(other).position.x < 500);
+        }
+        CHECK(was_there);
+        world.remove(id);
+        world.remove(other);
+    }
+}
+
+// Queries know both halves by the number of the body, and nobody else sees the parts of a portal.
+void portal_queries() {
+    Rooms rooms(60);
+    World &world = *rooms.place.world;
+    world.add(body(cube(20), {0, 0, 20}));
+    const Id middle = world.add(body(cube(20), {0, 0, 60}));
+    rooms.place.run(1);
+    const auto below = world.ray({300, 0, 50}, {-600, 0, 0}, {});
+    const auto above = world.ray({5300, 300, 1010}, {-600, 0, 0}, {});
+    CHECK(below && below->body == middle && above && above->body == middle);
+    CHECK(!world.ray({5300, 300, 1010}, {-600, 0, 0}, {.ignored = {middle}}));
+    CHECK(world.touching_box({4990, 290, 1005}, {5010, 310, 1015}, {}) == std::vector<Id>{middle});
+    CHECK(!world.ray({35, 0, 30}, {0, 0, 25}, {}));
+    // the mask of the layer 1 only, a frozen or removed one has no other half
+    CHECK(world.set(middle, Property::Frozen, 1));
+    world.step(kTick, 1);
+    CHECK(!world.ray({5300, 300, 1010}, {-600, 0, 0}, {}));
+    CHECK(world.set(middle, Property::Frozen, 0));
+    world.step(kTick, 1);
+    CHECK(world.ray({5300, 300, 1010}, {-600, 0, 0}, {}));
+    CHECK(world.remove(middle));
+    CHECK(!world.ray({5300, 300, 1010}, {-600, 0, 0}, {}));
+    CHECK(world.bodies() == 4);
+}
+
+// Crates that fall through a floor again and again, with a pile below. The same steps have the same bits, also after restore() and correct().
+void portal_rewind() {
+    for (const int threads : {0, 3}) {
+        Rooms rooms(200, 0.7f, 100, threads);
+        World &world = *rooms.place.world;
+        std::vector<Id> ids;
+        const ShapePtr kinds[] = {cube(16), ball(14), cube(20)};
+        for (int i = 0; i < 24; ++i) ids.push_back(world.add(body(kinds[i % 3], {5000 + static_cast<float>(i % 3 * 25 - 25), 300 + static_cast<float>(i / 3 % 2 * 30 - 15), 1040 + static_cast<float>(i / 6 * 45)})));
+        const auto hash = [&] {
+            std::uint64_t value = 1469598103934665603u;
+            for (const Id id : ids) {
+                const State state = rooms.place.at(id);
+                for (const float number : {state.position.x, state.position.y, state.position.z, state.rotation.x, state.rotation.w, state.velocity.x, state.velocity.z, state.spin.y}) value = (value ^ std::bit_cast<std::uint32_t>(number)) * 1099511628211u;
+            }
+            return value;
+        };
+        std::map<int, std::uint64_t> wanted;
+        std::map<int, std::vector<State>> states;
+        std::size_t crossed = 0;
+        const auto step = [&](int tick) {
+            if (tick % 40 == 20) world.push(ids[static_cast<std::size_t>(tick / 40)], {0, 0, 90000}, std::nullopt);
+            world.step(kTick, 1);
+            crossed += world.crossings().size();
+        };
+        for (int tick = 0; tick < 200; ++tick) {
+            world.save(tick, 256);
+            wanted[tick] = hash();
+            for (const Id id : ids) states[tick].push_back(rooms.place.at(id));
+            step(tick);
+        }
+        const std::uint64_t end = hash();
+        CHECK(crossed > 10);
+        for (const int back : {198, 150, 60, 30, 10}) {
+            CHECK(world.correct(back, {}) == Correction::Changed && hash() == end);
+            CHECK(world.correct(back, states[back]) == Correction::Changed && hash() == end);
+        }
+        for (const int back : {190, 80, 35, 5}) {
+            CHECK(world.restore(back));
+            CHECK(hash() == wanted[back]);
+            for (int tick = back; tick < 200; ++tick) {
+                if (tick > back) world.save(tick, 256);
+                step(tick);
+            }
+            CHECK(hash() == end);
+        }
+        // told that one is already on the other side, or not yet
+        std::vector<State> moved = states[40];
+        for (State &state : moved) state.position.x = state.position.x > 2500 ? state.position.x - 5000 : state.position.x + 5000;
+        CHECK(world.correct(40, moved) == Correction::Changed && hash() != end);
+        // a portal that is closed since then does not come back
+        CHECK(world.close_portal(rooms.portal));
+        CHECK(world.restore(60));
+        for (int tick = 0; tick < 30; ++tick) world.step(kTick, 1);
+        CHECK(world.crossings().empty());
+    }
+}
+
+// What portals cost: nothing for a world without them, little for the ones nobody is in.
+void portal_cost() {
+    for (const int count : {0, 1, 32}) {
+        for (const bool is_across : {false, true}) {
+            Rooms rooms(60);
+            World &world = *rooms.place.world;
+            if (count == 0) world.close_portal(rooms.portal);
+            for (int i = 1; i < count; ++i) {
+                PortalSettings more = rooms.settings;
+                more.position[0].x += 3000 + static_cast<float>(i * 200);
+                more.position[1].x += 3000 + static_cast<float>(i * 200);
+                CHECK(world.open_portal(more) != 0);
+            }
+            const ShapePtr crate = cube(10);
+            for (int i = 0; i < 300; ++i) world.add(body(crate, {static_cast<float>(i % 20 * 40 - 1000), static_cast<float>(i / 20 * 40), 200}));
+            if (is_across) {
+                world.add(body(cube(20), {0, 0, 20}));
+                world.add(body(cube(20), {0, 0, 60}));
+            }
+            const auto start = Clock::now();
+            for (int i = 0; i < 60; ++i) world.step(kTick, 1);
+            const double time = std::chrono::duration<double, std::milli>(Clock::now() - start).count() / 60;
+            std::printf("  %2d portals, %s, 300 awake bodies: %.3f ms for a step\n", count, is_across ? "a crate in one" : "nobody in one ", time);
+            CHECK(time < 20);
+        }
+    }
+}
+
 // --- back in time
 
 // A bit of everything, code does the same in the same tick.
@@ -1615,6 +1945,7 @@ void memory() {
 const std::pair<const char *, void (*)()> kTests[] = {
     {"shapes", shapes}, {"fall", fall}, {"tower", tower}, {"velocity", velocity}, {"gravity", gravity}, {"weak_gravity", weak_gravity}, {"braking", braking}, {"lift", lift}, {"far_away", far_away}, {"ride", ride}, {"ride_drag", ride_drag}, {"ride_ends", ride_ends}, {"follow_free", follow_free}, {"follow_push", follow_push}, {"follow_struck", follow_struck}, {"follow_taken", follow_taken}, {"parked", parked}, {"pull", pull}, {"properties", properties},
     {"bounce", bounce}, {"fast", fast}, {"layers", layers}, {"rays", rays}, {"sweeps", sweeps}, {"limits", limits}, {"short_steps", short_steps}, {"same", same}, {"rewind_same", rewind_same}, {"rewind_changes", rewind_changes}, {"rewind_cost", rewind_cost}, {"correct_same", correct_same}, {"correct_asleep", correct_asleep}, {"correct_pile", correct_pile}, {"guess", guess}, {"tip", tip},
+    {"portal_stack", portal_stack}, {"portal_fall", portal_fall}, {"portal_edge", portal_edge}, {"portal_push", portal_push}, {"portal_close", portal_close}, {"portal_fast", portal_fast}, {"portal_queries", portal_queries}, {"portal_rewind", portal_rewind}, {"portal_cost", portal_cost},
 };
 
 }  // namespace

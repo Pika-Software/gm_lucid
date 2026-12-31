@@ -31,7 +31,7 @@ namespace {
 using namespace lua;
 
 // The protocol of the `lucid` table. Raise it when Dreamwork has to know about a change.
-constexpr int kVersion = 13;
+constexpr int kVersion = 14;
 
 #if defined(LUCID_CLIENT)
 // Any server that a player joins can run Lua. Real content stays far below this, a script that wants to fill the memory of
@@ -1334,6 +1334,43 @@ int physics_moved(lua_State *L) {
     return 1;
 }
 
+// world, position, rotation, position, rotation, width, height -> portal, nothing if the world is full. The x axis of both leads into the room
+int physics_portal(lua_State *L) {
+    physics::World &world = check_world(L);
+    physics::PortalSettings settings;
+    for (int side = 0; side < 2; ++side) {
+        settings.position[side] = check_place(L, 2 + side * 7, "position");
+        settings.rotation[side] = check_rotation(L, 5 + side * 7);
+    }
+    settings.width = static_cast<float>(check_number(L, 16, "width"));
+    settings.height = static_cast<float>(check_number(L, 17, "height"));
+    for (const float size : {settings.width, settings.height}) {
+        if (!(size >= 1 && size <= 65536)) throw Fault("the size must be between 1 and 65536");
+    }
+    const Id portal = world.open_portal(settings);
+    if (portal == 0) return 0;
+    lua_pushnumber(L, portal);
+    return 1;
+}
+
+int physics_close_portal(lua_State *L) {
+    lua_pushboolean(L, check_world(L).close_portal(check_id(L, 2, "portal")));
+    return 1;
+}
+
+// world, numbers -> how many bodies went through a portal in the last step. 3 numbers for each: body, portal, where it entered ( 0 or 1 )
+int physics_crossings(lua_State *L) {
+    const physics::World &world = check_world(L);
+    Filler out(L);
+    for (const physics::Crossing &crossing : world.crossings()) {
+        out.add(crossing.body);
+        out.add(crossing.portal);
+        out.add(crossing.side);
+    }
+    lua_pushnumber(L, static_cast<double>(world.crossings().size()));
+    return 1;
+}
+
 // world, number, most?
 int physics_save(lua_State *L) {
     physics::World &world = check_world(L);
@@ -1644,7 +1681,7 @@ void push_library(lua_State *L, State *state) {
     set_function<audio_render>(L, "render", state);
     lua_setfield(L, -2, "audio");
 
-    lua_createtable(L, 0, 33);
+    lua_createtable(L, 0, 42);
     set_function<physics_shape>(L, "shape", state);
     set_function<physics_run>(L, "run", state);
     set_function<physics_free>(L, "free", state);
@@ -1678,6 +1715,9 @@ void push_library(lua_State *L, State *state) {
     set_function<physics_restore>(L, "restore", state);
     set_function<physics_correct>(L, "correct", state);
     set_function<physics_contacts>(L, "contacts", state);
+    set_function<physics_portal>(L, "portal", state);
+    set_function<physics_close_portal>(L, "close_portal", state);
+    set_function<physics_crossings>(L, "crossings", state);
     set_function<physics_ray>(L, "ray", state);
     set_function<physics_sweep>(L, "sweep", state);
     set_function<physics_sweep_box>(L, "sweep_box", state);

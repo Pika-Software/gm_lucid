@@ -90,9 +90,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *input, std::size_t siz
     std::vector<ShapePtr> shapes;
     std::vector<Id> bodies{0};
     std::vector<State> states;
+    std::vector<Id> portals{0};
     int steps = 0;
     while (!in.empty()) {
-        const std::uint8_t what = in.byte() % 27;
+        const std::uint8_t what = in.byte() % 29;
         const Id body = bodies[in.byte() % bodies.size()];
         const ShapePtr shape = shapes.empty() ? nullptr : shapes[in.byte() % shapes.size()];
         const Filter filter{what % 2 == 0 ? ~0u : in.byte(), {body}};
@@ -151,6 +152,19 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *input, std::size_t siz
             else if (in.byte() % 2 == 0) world->wake(body);
             else world->sleep(body);
             break;
+        case 27: {
+            PortalSettings next;
+            for (int side = 0; side < 2; ++side) {
+                next.position[side] = in.vector();
+                next.rotation[side] = in.rotation();
+            }
+            next.width = in.number();
+            next.height = in.number();
+            if (portals.size() > 8) break;
+            if (const Id made = world->open_portal(next)) portals.push_back(made);
+            break;
+        }
+        case 28: world->close_portal(portals[in.byte() % portals.size()]); break;
         case 24: world->save(in.byte() % 8, 1 + in.byte() % 4); break;
         case 25: world->restore(in.byte() % 8); break;
         case 26: {
@@ -190,6 +204,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *input, std::size_t siz
             world->moved(states);
             for (const State &state : states) {
                 if (state.change != State::Change::Lost && (!is_usable(state.position) || !is_usable(state.rotation) || !is_usable(state.velocity) || !is_usable(state.spin))) std::abort();
+            }
+            for (const Crossing &crossing : world->crossings()) {
+                if (!world->find(crossing.body) && std::none_of(states.begin(), states.end(), [&](const State &state) { return state.body == crossing.body; })) std::abort();
             }
             for (const Contact &contact : world->contacts()) {
                 if (!std::isfinite(contact.speed + contact.position.x + contact.normal.x)) std::abort();
